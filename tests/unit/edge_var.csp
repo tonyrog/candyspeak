@@ -1,0 +1,28 @@
+// rising(V) and falling(V) on a #variable: its TRUTH changed at the last
+// commit, so the edge is seen in the cycle the rules first read the new value.
+// Only the value a cycle ends with counts -- a rule writing 1 and a later one
+// 0 is no edge -- and 5 -> 3 is none either: true both times.
+#variable N:8 = 0
+N = N + 1
+
+#variable A:1 = 0
+A = 1 ? N == 2
+A = 0 ? N == 5
+A = 1 ? N == 7      // ...and taken back in the same cycle
+A = 0 ? N == 7
+
+#variable W:8 = 0
+W = 5 ? N == 3
+W = 3 ? N == 4
+W = 0 ? N == 6
+
+#variable ARises = 0
+#variable AFalls = 0
+#variable WRises = 0
+#variable WFalls = 0
+#variable Seen = 0
+ARises = ARises + 1 ? rising(A)
+AFalls = AFalls + 1 ? falling(A)
+WRises = WRises + 1 ? rising(W)
+WFalls = WFalls + 1 ? falling(W)
+Seen = Seen + 1 ? A && rising(A)     // the new value is there with the edge

@@ -539,6 +539,7 @@ static void exprbuf_fcall(csp_rt_t* st,
 	case V_INDEX:
 	case V_TIMER:
 	case V_ANALOG:
+	case V_EDGE:
 	case V_DIGITAL: {
 	    // convert argument assumed index integer. exprbuf_var writes the
 	    // name inline into the fcall buffer (and interns it); we want the

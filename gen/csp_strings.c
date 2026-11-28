@@ -8,6 +8,7 @@ rochar s_void[] RODATA = "void";
 rochar s_index[] RODATA = "index";
 rochar s_number[] RODATA = "number";
 rochar s_any[] RODATA = "any";
+rochar s_edge[] RODATA = "edge";
 rochar s_object[] RODATA = "object";
 rochar s_bind[] RODATA = "bind";
 rochar s_define[] RODATA = "define";

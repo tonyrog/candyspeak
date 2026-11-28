@@ -1,0 +1,4 @@
+{cycles, 2}.
+{checks, [
+  {output_has, "function rising/1 argument 1 type mismatch"}
+]}.

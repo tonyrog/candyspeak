@@ -863,7 +863,9 @@ typedef enum {
     V_TIMER    = 8,
     V_DIGITAL  = 9,
     V_ANALOG   = 10,
-    V_FIELD    = 11,    
+    V_FIELD    = 11,
+    V_EDGE     = 12,    // match type: a #digital, or a #variable that is not a
+                        // #local -- what rising() and falling() take
 } vtype_t;
 
 // A flag on a CONFIG vtype (what decl_cfg_vt returns), above TYPE_BITS so the
@@ -2001,6 +2003,7 @@ typedef struct {
     unsigned seed_all:1;         // 1 during the first cycle: OP_CHG reads true so
                                  // every <- binding fires once and seeds a value
     unsigned sweep:1;            // full sequential sweep (OP_NEW/LEAVE enter/leave)
+    unsigned anye:1;             // eset has a bit set
     // Pending one-shot OP_SETO: the executing object number PLUS ONE, so 0 means
     // nothing is pending. The next instruction runs with cur/cbase pointed at the
     // named object, and eval_op's tail puts this back.
@@ -2434,6 +2437,10 @@ typedef struct _csp_rt_t
 				  // 0xffff: this one does not use the frame
     uint16_t   lframe;            // the frame's bytes: lheap[0, lframe) is shared
     set_group_t* lwatch;          // decls watched for change (local_watch_scan)
+    // Leaves whose TRUTH changed at the last commit (view_cap bits): what
+    // rising()/falling() on a #variable read. Its old and its new value meet
+    // only in the commit, so that is where the edge is taken.
+    set_group_t* eset;
     // allow device output latch=0 or disallow latch=1
     uint8_t latch;
     // Firmware upgrade mode: while this is set, csp_process_line hands every

@@ -17,6 +17,8 @@ extern rochar s_number[7] RODATA;
 #define ros_number ((rostring_t) s_number)
 extern rochar s_any[4] RODATA;
 #define ros_any ((rostring_t) s_any)
+extern rochar s_edge[5] RODATA;
+#define ros_edge ((rostring_t) s_edge)
 extern rochar s_object[7] RODATA;
 #define ros_object ((rostring_t) s_object)
 extern rochar s_bind[5] RODATA;

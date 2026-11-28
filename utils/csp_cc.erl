@@ -1126,7 +1126,7 @@ arg({J, E0, T}, Flt, {Avt, S}) ->
 	    {integer, _, integer} -> {E0, integer, S};
 	    {integer, _, float} -> {Ei, Si} = to_int(E0, S), {Ei, float, Si};
 	    {string, {imm, string, _}, _} -> {E0, string, S};
-	    {Kind, {var, Ix, Vt0}, _} when Kind =:= timer; Kind =:= digital;
+	    {Kind, {var, Ix, Vt0}, _} when Kind =:= timer; Kind =:= edge;
 					   Kind =:= index ->
 		%% by INDEX: the declaration's number, a literal
 		{{imm, load_vt(Vt0), Ix}, Vt0, S};
@@ -1183,8 +1183,8 @@ func(F, A) ->
 	   {"elapsed", 1, false, integer, [timer]},
 	   {"progress", 1, false, float, [timer]},
 	   {"changed", 1, false, integer, [index]},
-	   {"rising", 1, false, integer, [digital]},
-	   {"falling", 1, false, integer, [digital]},
+	   {"rising", 1, false, integer, [edge]},
+	   {"falling", 1, false, integer, [edge]},
 	   {"print", 1, false, integer, [any]},
 	   {"print", 2, false, integer, [any, any]},
 	   {"print", 3, false, integer, [any, any, any]},

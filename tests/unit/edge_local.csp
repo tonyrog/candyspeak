@@ -1,0 +1,5 @@
+// A #local has no commit, so no last value to take an edge against: refused.
+#variable X:1 = 0
+#local L:1 = X
+#variable C = 0
+C = C + 1 ? rising(L)

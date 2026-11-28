@@ -1,0 +1,11 @@
+% A rises once (after N == 2) and falls once (after N == 5); the 1-then-0 at
+% N == 7 is no edge. W rises at 0 -> 5, not at 5 -> 3, and falls at 3 -> 0.
+{cycles, 12}.
+{modes, [seq]}.
+{checks, [
+  {final_var, "ARises", 1},
+  {final_var, "AFalls", 1},
+  {final_var, "WRises", 1},
+  {final_var, "WFalls", 1},
+  {final_var, "Seen", 1}
+]}.

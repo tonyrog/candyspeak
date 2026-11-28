@@ -28,7 +28,8 @@
 %%%       DOUT starts as DIN, the committed values; the inputs are sampled
 %%%       into DOUT; every rule reads DIN and writes DOUT, in source order, the
 %%%       last write winning; changed(X) is "X was written to a new value so
-%%%       far this cycle", rising/falling(X) DIN against DOUT; a `<-' runs when
+%%%       far this cycle", rising/falling(X) DIN against DOUT on a pin and
+%%%       against the DIN before on a variable; a `<-' runs when
 %%%       something on its right changed so far, or on the seed cycle; a rule
 %%%       outside every block runs in INIT and NORMAL only, an #in block in
 %%%       its states, a #when while its condition holds; FAILSAFE is never
@@ -61,7 +62,8 @@ env(Ast, Float) ->
     lists:foldl(fun decl/2,
 		#{float => Float,
 		  sigs => #{}, consts => #{}, locals => #{}, states => [],
-		  tables => #{}, arrays => #{}, bound => #{}, slots => #{}},
+		  tables => #{}, arrays => #{}, bound => #{}, slots => #{},
+		  pins => #{}},
 		Ast).
 
 decl({states, _, Names}, E) ->
@@ -74,9 +76,10 @@ decl({Kind, _, {'WORD', _, N}, {array_size, _, {'INT', _, Sz}}, Res, Opts, _X}, 
   when Kind =:= digital; Kind =:= analog; Kind =:= variable ->
     K = list_to_integer(Sz),
     Sig = sig(Kind, Res, Opts),
+    Ns = [elem(N, I) || I <- lists:seq(0, K - 1)],
     E#{sigs := maps:merge(maps:get(sigs, E),
-			  maps:from_list([{elem(N, I), Sig}
-					  || I <- lists:seq(0, K - 1)])),
+			  maps:from_list([{Ni, Sig} || Ni <- Ns])),
+       pins := pins(Kind, Ns, E),
        arrays := maps:put(N, K, maps:get(arrays, E))};
 decl({define, _, {'WORD', _, N}, X}, E)                         -> const(N, X, E);
 decl({param, _, {'WORD', _, N}, _Res, _Opts, X}, E)             -> const(N, X, E);
@@ -95,9 +98,17 @@ decl({Kind, _, {'WORD', _, N}, scalar, Res, Opts, _X}, E)
   when Kind =:= digital; Kind =:= analog; Kind =:= variable ->
     B = maps:from_list([{N, true} || proplists:is_defined(bind, Opts)]),
     E#{sigs := maps:put(N, sig(Kind, Res, Opts), maps:get(sigs, E)),
+       pins := pins(Kind, [N], E),
        bound := maps:merge(maps:get(bound, E), B)};    % a buffer's bits
 decl(_, E) ->
     E.
+
+%% The #digital names: an edge on one is its sample, on a variable its last
+%% commit (edge/5).
+pins(digital, Ns, E) ->
+    maps:merge(maps:get(pins, E), maps:from_list([{N, true} || N <- Ns]));
+pins(_, _Ns, E) ->
+    maps:get(pins, E).
 
 const(N, X, E) ->
     case eval(X, #{}, E) of
@@ -230,22 +241,37 @@ num("clip", [X, _, _])     -> X;
 num(_, _)                  -> unknown.
 
 %% Within a cycle (Vals carries it as '$'): changed() reads what was written
-%% so far, an edge DIN against DOUT.
+%% so far. An edge on a #digital is DIN against DOUT, the sample on its way
+%% in; on a #variable its truth at the last commit, DIN against the DIN of
+%% the cycle before (In's `prev'), and unknown without it.
 edge("changed", N, _Vals, #{dirty := D}, _E) ->
     case maps:get(N, D, false) of
 	true    -> 1;
 	unsure   -> unknown;
 	false   -> 0
     end;
-edge(F, N, Vals, #{out := Out}, E) ->
-    case {name(N, Vals, E), maps:get(N, Out, unknown)} of
+edge(F, N, Vals, C = #{out := Out}, E) ->
+    Other = case maps:is_key(N, maps:get(pins, E)) of
+		true  -> maps:get(N, Out, unknown);
+		false -> maps:get(N, maps:get(prev, C), unknown)
+	    end,
+    case {name(N, Vals, E), Other} of
 	{I, O} when is_number(I), is_number(O) ->
 	    case F of
-		"rising"  -> b(I =:= 0 andalso O =/= 0);
-		"falling" -> b(I =/= 0 andalso O =:= 0)
+		"rising"  -> pin_or_var(N, E, I == 0 andalso O /= 0,
+					O == 0 andalso I /= 0);
+		"falling" -> pin_or_var(N, E, I /= 0 andalso O == 0,
+					O /= 0 andalso I == 0)
 	    end;
 	_ -> unknown
     end.
+
+%% A pin's edge is DIN to DOUT, a variable's the previous DIN to DIN.
+pin_or_var(N, E, Pin, Var) ->
+    b(case maps:is_key(N, maps:get(pins, E)) of
+	  true  -> Pin;
+	  false -> Var
+      end).
 
 %% true, false or unknown: a value as a condition is `!= 0'.
 truth(X, Vals, E) ->
@@ -649,8 +675,9 @@ wake(#{guard := G, assigns := As, gates := Gs}) ->
 
 %% One cycle from the committed values Din. In: what was sampled this cycle
 %% (see sampled/2) by name, {timeout, T} => 0 | 1 for a timer that fired,
-%% {elapsed, T} => Ms, cycle => N and tick => Ms for cycle() and tick(), and
-%% `seed => true' on the first cycle. Opts: mode => seq (the default) or
+%% {elapsed, T} => Ms, cycle => N and tick => Ms for cycle() and tick(),
+%% `seed => true' on the first cycle, and prev => the Din of the cycle before,
+%% for an edge on a variable. Opts: mode => seq (the default) or
 %% reactive, and for reactive woken => what the cycle before changed (its
 %% `changed').
 %%
@@ -666,7 +693,7 @@ cycle(#{env := E, rules := Rs}, Din, In, Opts) ->
     Vals = maps:merge(Din, maps:filter(fun(K, _) -> is_tuple(K) orelse K =:= cycle
 							orelse K =:= tick end, In)),
     C0 = #{din => Din, out => Din, dirty => #{}, fired => [], unsure => [],
-	   woke => [], phase => input},
+	   woke => [], phase => input, prev => maps:get(prev, In, #{})},
     C1 = maps:fold(fun(N, V, C) when is_list(N) -> write(N, V, C, E);
 		      (_, _, C) -> C
 		   end, C0, In),

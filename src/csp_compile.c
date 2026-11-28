@@ -2356,6 +2356,12 @@ int csp_match_args(csp_rt_t* st, const csp_func_t* fn, int arity, rentry_t* rarg
 	case V_FIELD:
 	    if (arg.X && (decl(st,INDEX(arg.ix),type) == DECL_FIELD)) break;
 	    goto mismatch;
+	case V_EDGE:
+	    if (arg.X && ((decl(st,INDEX(arg.ix),type) == DECL_DIGITAL) ||
+			  ((decl(st,INDEX(arg.ix),type) == DECL_VARIABLE) &&
+			   !decl(st,INDEX(arg.ix),local))))
+		break;
+	    goto mismatch;
 	default:
 	    goto mismatch;
 	}
@@ -2553,6 +2559,7 @@ NOINLINE static int process_fcall(csp_rt_t* st, const token_t* word,
 	case V_DIGITAL:
 	case V_ANALOG:
 	case V_FIELD:
+	case V_EDGE:
 	case V_INDEX:
 	    // check object type !!!
 	    if (!arg.X) { // must be a "variable"

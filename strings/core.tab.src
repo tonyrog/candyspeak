@@ -18,6 +18,7 @@ void void
 index index
 number number
 any any
+edge edge
 
 # 'object' is a listing word, not syntax: an instance is `# ModName ObjName`,
 # reached when the word after '#' is not a declaration keyword. There is no

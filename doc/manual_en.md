@@ -702,6 +702,15 @@ does. So a trigger does not make a response faster than one cycle — what it bu
 is that an edge shorter than a cycle is not *missed*. `rising(X)` is the same
 edge sampled in software, and misses those.
 
+`rising()` and `falling()` take a `#variable` too, and there the edge is in
+another place. A pin's edge is the sample on its way in: `rising(Btn)` holds
+in the cycle the press is sampled, while the rules still read `Btn` as 0. A
+variable's edge is its truth changing at the last commit: `rising(Deb)` holds
+in the cycle the rules first read `Deb` as true, so `Deb && rising(Deb)` is
+true. Only the value a cycle ends with counts -- a rule writing 1 and a later
+one 0 is no edge -- and `5 -> 3` is none either. A `#local` has no commit and
+is refused.
+
 Trigger words are ordinary names: `#variable ready = 0` is still legal.
 
 See `doc/EVENTS.md` for the board side, and `utils/gen_chips.erl --irq-of
@@ -1959,10 +1968,10 @@ storage as its buffer, so it is correct immediately.
 |----------|-------------|
 | `timeout(T)` | True for one cycle when timer T expires |
 | `elapsed(T)` | Milliseconds since T started |
-| `progress(T)` | 0-100, percentage of timer period elapsed |
+| `progress(T)` | Float 0.0-1.0: elapsed(T) / period, 1.0 when T is not running |
 | `changed(x)` | True if x changed this cycle |
-| `rising(x)` | True on 0→1 transition in digital input |
-| `falling(x)` | True on 1→0 transition in digital input |
+| `rising(x)` | True on a false→true edge of a `#digital` or a `#variable` |
+| `falling(x)` | True on a true→false edge of a `#digital` or a `#variable` |
 | `cycle()` | Current cycle number |
 | `tick()` | Current time in milliseconds |
 | `abs(x)` | Absolute value (integer or float, follows the argument) |
@@ -3038,7 +3047,7 @@ Timer = 1 ? condition               // start timer
 ```
 timeout(T)    // true one cycle at timeout
 elapsed(T)    // ms since start
-progress(T)   // 0-100% of period
+progress(T)   // 0.0 .. 1.0 of the period
 T = 1         // start the timer over from now
 T = 0         // stop it
 ```

@@ -1122,6 +1122,7 @@ const char* csp_cfmt_vtype(vtype_t vt)
     case V_DIGITAL: return "V_DIGITAL";
     case V_ANALOG: return "V_ANALOG";
     case V_FIELD: return "V_FIELD";
+    case V_EDGE: return "V_EDGE";
     default: return "UNDEFINED";
     }
 }

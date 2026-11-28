@@ -870,7 +870,7 @@ variabel är samma lagring som sin buffert och är därför korrekt omedelbart.
 |----------|-------------|
 | `timeout(T)` | Sant en cykel när timer T går ut |
 | `elapsed(T)` | Millisekunder sedan T startade |
-| `progress(T)` | 0-100, hur långt timern kommit (%) |
+| `progress(T)` | Float 0.0-1.0: elapsed(T) / perioden, 1.0 när T inte går |
 | `changed(x)` | Sant om x ändrades denna cykel |
 | `rising(x)` | Sant vid 0→1 övergång på digital ingång |
 | `falling(x)` | Sant vid 1→0 övergång på digital ingång |

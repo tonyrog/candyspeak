@@ -17,6 +17,7 @@ void void
 index index
 number number
 any any
+edge edge
 object object
 bind bind
 define define

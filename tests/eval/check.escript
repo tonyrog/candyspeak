@@ -151,13 +151,14 @@ judge(Base, P, Ins, Tr, Mode) ->
     %% Erlang cycle's own word on it, carried along
     %% A #local is not in csp's dump: what the Erlang cycle had for one is
     %% carried on to the next, under csp's state.
-    {Bad0, _, _} = lists:foldl(
-                  fun({{Ca, Din, Fa}, B = {Cb, _, _}}, {Acc, Woken, Ls}) when Cb =:= Ca + 1 ->
+    %% And the Din before, for an edge on a variable.
+    {Bad0, _, _, _} = lists:foldl(
+                  fun({{Ca, Din, Fa}, B = {Cb, _, _}}, {Acc, Woken, Ls, Prev}) when Cb =:= Ca + 1 ->
                           {Bs, W, Vs} = step(P, Ins, {Ca, maps:merge(Ls, Din), Fa}, B,
-                                             #{mode => Mode, woken => Woken}),
-                          {Acc ++ Bs, W, maps:with(slots(P), Vs)};
-                     (_, {Acc, _, _}) -> {Acc, [], #{}}
-                  end, {[], [], #{}}, Steps),
+                                             #{mode => Mode, woken => Woken, prev => Prev}),
+                          {Acc ++ Bs, W, maps:with(slots(P), Vs), Din};
+                     (_, {Acc, _, _, _}) -> {Acc, [], #{}, #{}}
+                  end, {[], [], #{}, #{}}, Steps),
     Bad = Bad0,
     case Bad of
         [] -> {ok, length(Steps)};
@@ -171,7 +172,8 @@ judge(Base, P, Ins, Tr, Mode) ->
     end.
 
 step(P = #{env := #{sigs := Sigs}}, Ins, {C0, Din, _}, {C, Dout, Fired}, Opts) ->
-    In0 = maps:merge(#{seed => C0 =:= 0, cycle => C},
+    In0 = maps:merge(#{seed => C0 =:= 0, cycle => C,
+                       prev => maps:get(prev, Opts)},
                      maps:with(Ins, Dout)),
     In = case get({tick, C}) of
              undefined -> In0;

@@ -376,6 +376,7 @@ static rostring_t const vtype_tab[] RODATA = {
     [V_ANALOG] = ros_analog,
     [V_TIMER] = ros_timer,
     [V_FIELD] = ros_field,
+    [V_EDGE] = ros_edge,
 };
 
 rostring_t csp_fmt_vtype(vtype_t vt)
@@ -926,19 +927,37 @@ static value_t fn_changed(csp_rt_t* st,uint16_t type,
     return ret;
 }
 
-// An edge between the two halves of the transaction: DIN is what the rules
-// read, last cycle's committed value, and DOUT this cycle's sample (csp_input
-// writes the shadow; csp_commit copies it over after the rules).
+// An edge. A PIN: between the two halves of the transaction, DIN what the
+// rules read, last cycle's committed value, and DOUT this cycle's sample
+// (csp_input writes the shadow; csp_commit copies it over after the rules) --
+// the edge on its way in. A VARIABLE: its truth changed at the last commit
+// (eset), so the rules read the new value in the cycle the edge is seen.
+// DOUT would not do there: any rule may write it, and the last write wins.
+static int edge(csp_rt_t* st, index_t ix, int to)
+{
+    csp_view_t* v = csp_view(st, ix);
+    value_t* iptr;
+    value_t* optr;
+    value_t cv;
+    int was, is;
+
+    if (csp_view_get_kind(v) != VIEW_SLOT) {
+	if (!bitset_tst(st->eset, st_index(st, ix)))
+	    return 0;
+	csp_dio_get(st, ix, &cv, DIN);
+	return (cv.u != 0) == to;
+    }
+    csp_dio_slots(st, ix, &iptr, &optr);
+    was = (value_get_d_val(iptr) != 0);
+    is = (value_get_d_val(optr) != 0);
+    return (was != is) && (is == to);
+}
+
 static value_t fn_rising(csp_rt_t* st,uint16_t type,
 			 value_t* args, uint8_t nargs)
 {
     value_t ret;
-    index_t ty = args[0].u;
-    value_t* iptr;    
-    value_t* optr;
-
-    csp_dio_slots(st, ty, &iptr, &optr);
-    ret.i = !value_get_d_val(iptr) && value_get_d_val(optr);
+    ret.i = edge(st, args[0].u, 1);
     return ret;
 }
 
@@ -946,12 +965,7 @@ static value_t fn_falling(csp_rt_t* st,uint16_t type,
 			  value_t* args, uint8_t nargs)
 {
     value_t ret;
-    index_t ty = args[0].u;
-    value_t* iptr;    
-    value_t* optr;
-
-    csp_dio_slots(st, ty, &iptr, &optr);
-    ret.i = value_get_d_val(iptr) && !value_get_d_val(optr);
+    ret.i = edge(st, args[0].u, 0);
     return ret;
 }
 
@@ -1035,8 +1049,8 @@ const csp_func_t csp_builtin_funcs[] RODATA = {
     CSP_FUNC_ENT(s_progress, 1, 0, V_FLOAT, MAKE_TYPE1(V_TIMER), fn_progress),
     // variable changed detection
     CSP_FUNC_ENT(s_changed, 1, 0, V_INTEGER, MAKE_TYPE1(V_INDEX), fn_changed),
-    CSP_FUNC_ENT(s_rising,  1, 0, V_INTEGER, MAKE_TYPE1(V_DIGITAL), fn_rising),
-    CSP_FUNC_ENT(s_falling, 1, 0, V_INTEGER, MAKE_TYPE1(V_DIGITAL), fn_falling),
+    CSP_FUNC_ENT(s_rising,  1, 0, V_INTEGER, MAKE_TYPE1(V_EDGE), fn_rising),
+    CSP_FUNC_ENT(s_falling, 1, 0, V_INTEGER, MAKE_TYPE1(V_EDGE), fn_falling),
 
     // print 1..4 arguments
     CSP_FUNC_ENT(s_print,   1, 0, V_INTEGER, MAKE_TYPE1(V_ANY),  fn_print),
@@ -1954,6 +1968,21 @@ static uint16_t leaf_region(csp_rt_t* st, csp_view_t* v, uint16_t* np)
     return csp_view_get_pos(v);
 }
 
+static int nonzero(const uint8_t* p, uint16_t n)
+{
+    while (n--)
+	if (*p++)
+	    return 1;
+    return 0;
+}
+
+static void eset_clear(csp_rt_t* st)
+{
+    if (st->es.anye)
+	memset(st->eset, 0, BITSET_GROUPS(st->view_cap) * sizeof(set_group_t));
+    st->es.anye = 0;
+}
+
 // mirror dirty leaf storage between the two heaps (everything lives in the heap)
 NOINLINE static void heap_dset_copy(csp_rt_t* st, dio_t to, dio_t from)
 {
@@ -1976,6 +2005,14 @@ NOINLINE static void heap_dset_copy(csp_rt_t* st, dio_t to, dio_t from)
 		    bits >>= 1;
 		    i++;
 		    continue;
+		}
+		// The edge: a variable's truth before and after. It owns its
+		// bytes, so any of them non-zero is true.
+		if ((to == DIN) && (csp_view_get_kind(v) == VIEW_OWN) &&
+		    (nonzero(st->heap[DIN] + hp, n) !=
+		     nonzero(st->heap[DOUT] + hp, n))) {
+		    bitset_set(st->eset, i);
+		    st->es.anye = 1;
 		}
 		memcpy(st->heap[to] + hp, st->heap[from] + hp, n);
 		// Committing a change into a buffer with a TRANSPORT is what
@@ -2014,6 +2051,7 @@ void csp_undo(csp_rt_t* st)
 // next cycle's rules ran, and a rule guarded on `.rx` alone never fired.
 void csp_commit_values(csp_rt_t* st)
 {
+    eset_clear(st);             // an edge lives one cycle
     if (st->es.anyd)
 	heap_dset_copy(st, DIN, DOUT);
     memset(st->dset, 0, BITSET_GROUPS(st->view_cap) * sizeof(set_group_t));
@@ -4129,6 +4167,7 @@ int csp_mem_init(csp_rt_t* st, size_t size)
     // view/dset/buf/heap are all sized to the estimate in csp_rt_start.
     st->view = NULL;
     st->dset = NULL;
+    st->eset = NULL;
     st->view_cap = 0;
     st->heap[DIN] = st->heap[DOUT] = NULL;
     st->lheap = NULL;
@@ -6881,6 +6920,8 @@ int csp_rt_start(csp_rt_t* st)
 	st->view  = (csp_view_t*)csp_mid_alloc(st, (size_t)e.nleaf * sizeof(csp_view_t));
 	st->dset  = (set_group_t*)csp_mid_alloc(st,
 		     (size_t)BITSET_GROUPS(e.nleaf ? e.nleaf : 1) * sizeof(set_group_t));
+	st->eset  = (set_group_t*)csp_mid_alloc(st,
+		     (size_t)BITSET_GROUPS(e.nleaf ? e.nleaf : 1) * sizeof(set_group_t));
 	st->buf   = (csp_buf_t*)csp_mid_alloc(st, (size_t)e.nbuf * sizeof(csp_buf_t));
 	st->heap[DIN] = (uint8_t*)csp_mid_alloc(st, 2 * hbytes + lbytes);
 	st->io     = (index_t*)csp_mid_alloc(st, (size_t)e.nio * sizeof(index_t));
@@ -6921,6 +6962,8 @@ int csp_rt_start(csp_rt_t* st)
     st->esp = 0;              // drop half-run OP_NEW/OP_LEAVE call stack
     st->cur = 0;              // back to the global module
     memset(st->dset, 0, BITSET_GROUPS(st->view_cap) * sizeof(set_group_t));    // no stale dirty leaves survive into the rebuild
+    memset(st->eset, 0, BITSET_GROUPS(st->view_cap) * sizeof(set_group_t));
+    st->es.anye = 0;
     st->nt = 0;
     st->nio = 0;
     st->nm = 0;

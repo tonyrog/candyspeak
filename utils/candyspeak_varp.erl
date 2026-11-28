@@ -1,6 +1,7 @@
 %%% @author Claude Opus 5
 %%% @doc
-%%%     candyspeak -> varp `system', for bounded model checking.
+%%%     candyspeak -> varp `system', for bounded model checking. What a user
+%%%     writes, every #annotate varp, is described in doc/varp.md.
 %%%
 %%%     Reads the same parse tree candyspeak.erl:to_c/1 walks, and emits a varp
 %%%     model of the program, so a property can be PROVED rather than tested.
@@ -34,8 +35,8 @@
 %%%     `next(N) == N + 1' on an 8 bit N has NO successor at 255 -- a path the
 %%%     program takes would be cut off, and a proof would skip it. Every value
 %%%     stored into a variable or a local is therefore folded into the declared
-%%%     width (wrap/4), from an interval of what the expression can be (rng/2).
-%%%     An expression that may land more than one wrap away is not translated.
+%%%     width with varp's wrap(E, T), the low bits read as the target's type,
+%%%     when the interval of what the expression can be (rng/2) leaves it.
 %%%     Arithmetic between the stores is exact, where the runtime is 32 bit.
 %%%
 %%%     WHAT CANNOT BE MODELLED, and what is done about it
@@ -54,8 +55,8 @@
 %%%     once per instance as `s1.X', its own State, the instance line's
 %%%     bindings as the runtime makes them.
 %%%
-%%%     Part writes (`T.period = X' in a rule), arrays, `/', a shift by a
-%%%     variable or of a value that may be negative, and the
+%%%     Part writes other than `T.period = X' (see timers/1), arrays, `/', a
+%%%     shift by a variable or of a value that may be negative, and the
 %%%     arithmetic functions are not translated. A variable written by any such rule is emitted as `input'
 %%%     instead of `state': FREE. That is deliberately conservative -- the model
 %%%     then has MORE behaviour than the program, so a proof still holds, while a
@@ -101,7 +102,8 @@
 %%%     The names, then what is counted over them in every cycle: `down' the
 %%%     ones held, `events' the ones pressed or let go since the last sample,
 %%%     `presses' and `releases' each alone; <= < == >= > and a number.
-%%%     `low': held is 0 (active low), so a press is a falling edge. Each count
+%%%     `low': held is 0 (active low), so a press is a falling edge; `high',
+%%%     the default, says the other. Each count
 %%%     is a [LTE n](...) assumed in every cycle, as the solver's own are, so
 %%%     the edges are allowed.
 %%%     Every invariant is conjoined with `St != FAILSAFE' into the one
@@ -183,7 +185,8 @@ model(In, Opts) ->
 				   timers => [{T, P} || {T, P, _}
 							    <- maps:get(timers, C)],
 				   frames => frames(Ast, C),
-				   names => names(C)}}
+				   names => names(C),
+				   hidden => hidden(C)}}
 		    catch throw:{varp_annotate, _, _, _} = E -> {error, E}
 		    end;
 		{instances_not_modelled, _} = E -> {error, E}
@@ -198,9 +201,475 @@ names(C) ->
 		    || N <- maps:keys(maps:get(sigs, C)) ++
 			   [I ++ ".State" || I <- maps:get(insts, C)],
 		       varp_name(N) =/= N] ++
+		   [{fname(K, X, M), X ++ "." ++ M ++ Sfx}
+		    || {X, Ms} <- maps:get(fmodes, C, []), {M, _} <- Ms,
+		       {K, Sfx} <- [{"fa", ".allowed"}, {"ff", ""}]] ++
 		   [{tname(K, T), "u_" ++ K ++ "_" ++ T}
-		    || {T, _, _} <- maps:get(timers, C), K <- ["run", "el"],
+		    || {T, _, _} <- maps:get(timers, C), K <- ["run", "el", "per"],
 		       varp_name(T) =/= T]).
+
+%%% ------------------------------------------------------------- floats
+%%%
+%%% FLOATS are Q16.16, as the fixpoint build has them: a `32/fixpoint' state,
+%%% the raw int32 scaled by 2^16. varp computes them on the raw integers as
+%%% the runtime does -- `*' the product's floor, `/' (a << 16) / b toward
+%%% zero, by zero 0 (fix_div) -- and a literal is the very Q16.16 the
+%%% runtime gets (IEEE bits correctly rounded, then to the nearest, halves
+%%% away from zero). An integer meeting a float is shifted up (CVTIF), and
+%%% only one that fits in 16 bits is translated: CVTIF wraps beyond.
+%%%
+%%% frng/2 is the raw interval. `+' and `-' are modular, so their result may
+%%% leave int32 and is folded only at the store. What is not modular -- `*',
+%%% `/', a comparison, a function, trunc(), round() -- reads what the runtime
+%%% has there, the int32 it wrapped to: fop/2 wraps an operand that may not
+%%% fit, and fclamp/1 says what is left of its interval.
+-define(I32_LO, -2147483648).
+-define(I32_HI, 2147483647).
+
+is_flt({'FLT', _, _}, _C) -> true;
+is_flt({field, _, {'WORD', _, N}}, C) ->
+    case maps:find(N, maps:get(sigs, C)) of
+	{ok, #{float := true}} -> true;
+	{ok, _} -> false;
+	error ->
+	    maps:is_key(N, maps:get(fconsts, C, #{})) orelse
+		maps:get(float, maps:get(N, maps:get(locals, C), #{}), false)
+    end;
+is_flt({'-', _, M}, C) -> is_flt(M, C);
+is_flt({Op, _, L, R}, C) when Op =:= '+'; Op =:= '-'; Op =:= '*'; Op =:= '/';
+			      Op =:= '%' ->
+    is_flt(L, C) orelse is_flt(R, C);
+is_flt({call, _, {'WORD', _, "after"}, [E]}, C) -> is_flt(E, C);
+is_flt({call, _, {'WORD', _, F}, As}, C) when F =:= "min"; F =:= "max";
+					       F =:= "abs"; F =:= "clip" ->
+    lists:any(fun(A) -> is_flt(A, C) end, As);
+is_flt(_, _C) -> false.
+
+%% min, max, abs and clip, of integers or of Q16.16 -- the same ternaries,
+%% as the runtime has them (fn_min, fn_clip, ...): a float anywhere makes
+%% the call float, and the others are promoted. The interval is a superset.
+nfun_rng("min", [{A, B}, {X, Y}]) -> {min(A, X), min(B, Y)};
+nfun_rng("max", [{A, B}, {X, Y}]) -> {max(A, X), max(B, Y)};
+nfun_rng("abs", [{A, B}]) when A >= 0 -> {A, B};
+nfun_rng("abs", [{A, B}]) when B =< 0 -> {-B, -A};
+nfun_rng("abs", [{A, B}]) -> {0, max(-A, B)};
+nfun_rng("clip", [{A, B}, {L0, L1}, {H0, H1}]) ->
+    {lists:min([A, L0, H0]), lists:max([B, L1, H1])};
+nfun_rng(_, _) -> error.
+
+nfun_text("min", [A, B]) -> ["((", A, ") < (", B, ") ? (", A, ") : (", B, "))"];
+nfun_text("max", [A, B]) -> ["((", A, ") > (", B, ") ? (", A, ") : (", B, "))"];
+nfun_text("abs", [X]) -> ["((", X, ") < 0 ? 0 - (", X, ") : (", X, "))"];
+nfun_text("clip", [X, L, H]) ->
+    ["((", X, ") < (", L, ") ? (", L, ") : ((", X, ") > (", H, ") ? (", H,
+     ") : (", X, ")))"].
+
+nfun_arity("min") -> 2;
+nfun_arity("max") -> 2;
+nfun_arity("abs") -> 1;
+nfun_arity("clip") -> 3;
+nfun_arity(_) -> none.
+
+fits32({Lo, Hi}) -> Lo >= ?I32_LO andalso Hi =< ?I32_HI.
+
+%% An operand as the runtime reads it: wrapped into Q16.16 when it may not
+%% fit, and the interval that is left.
+fclamp(R) ->
+    case fits32(R) of
+	true -> R;
+	false -> {?I32_LO, ?I32_HI}
+    end.
+
+fop(E, C) ->
+    T = vexpr(E, C, num),
+    case frng(E, C) of
+	{ok, R} ->
+	    case fits32(R) of
+		true -> T;
+		false -> ["wrap(", T, ", 32/fixpoint)"]
+	    end;
+	error -> T
+    end.
+
+%% The raw Q16.16 interval of a float expression -- or of an integer one,
+%% as CVTIF makes it.
+frng(E, C) ->
+    case is_flt(E, C) of
+	false ->
+	    case rng(E, C) of
+		{ok, {Lo, Hi}} when Lo >= -32768, Hi =< 32767 ->
+		    {ok, {Lo * 65536, Hi * 65536}};
+		_ -> error
+	    end;
+	true -> frng0(E, C)
+    end.
+
+frng0(E = {'FLT', _, _}, _C) ->
+    case flit(E) of
+	{ok, Q} -> {ok, {Q, Q}};
+	error -> error
+    end;
+frng0({field, _, {'WORD', _, N}}, C) ->
+    case maps:find(N, maps:get(fconsts, C, #{})) of
+	{ok, Q} -> {ok, {Q, Q}};
+	error ->
+	    case maps:find(N, maps:get(locals, C)) of
+		{ok, L} -> flocal_rng(N, L, C);
+		error -> {ok, {?I32_LO, ?I32_HI}}
+	    end
+    end;
+frng0({'-', _, M}, C) ->
+    case frng(M, C) of
+	{ok, {Lo, Hi}} -> {ok, {-Hi, -Lo}};
+	error -> error
+    end;
+frng0({'+', _, L, R}, C) ->
+    fboth(L, R, C, false, fun({A, B}, {X, Y}) -> {A + X, B + Y} end);
+frng0({'-', _, L, R}, C) ->
+    fboth(L, R, C, false, fun({A, B}, {X, Y}) -> {A - Y, B - X} end);
+frng0({'*', _, L, R}, C) ->
+    fboth(L, R, C, true,
+	  fun({A, B}, {X, Y}) ->
+		  Ps = [floor_div(P * Q, 65536) || P <- [A, B], Q <- [X, Y]],
+		  {lists:min(Ps), lists:max(Ps)}
+	  end);
+frng0({'/', _, L, R}, C) ->
+    case fboth(L, R, C, true,
+	       fun({A, B}, {X, Y}) ->
+		       Top = max(abs(A), abs(B)) * 65536,
+		       Least = case X =< 0 andalso Y >= 0 of
+				   true -> 1;
+				   false -> min(abs(X), abs(Y))
+			       end,
+		       M = Top div Least,
+		       {-M, M}
+	       end) of
+	{ok, R1} -> {ok, R1};                  % wrapped as fix_div casts, vnum/2
+	error -> error
+    end;
+frng0({call, _, {'WORD', _, "after"}, [E]}, C) -> frng(E, C);
+frng0({call, _, {'WORD', _, F}, As}, C) ->
+    case nfun_arity(F) =:= length(As) of
+	true ->
+	    Rs = [frng(A, C) || A <- As],
+	    case lists:member(error, Rs) of
+		false -> {ok, nfun_rng(F, [fclamp(R) || {ok, R} <- Rs])};
+		true -> error
+	    end;
+	false -> error
+    end;
+frng0(_, _C) -> error.
+
+%% Both operands' intervals, wrapped into int32 when the operation is not
+%% modular (see fop/2).
+fboth(L, R, C, Strict, F) ->
+    case {frng(L, C), frng(R, C)} of
+	{{ok, A}, {ok, B}} when Strict -> {ok, F(fclamp(A), fclamp(B))};
+	{{ok, A}, {ok, B}} -> {ok, F(A, B)};
+	_ -> error
+    end.
+
+%% A float #local reads as what was stored, as local_rng/2 for an integer.
+flocal_rng(N, L, C) ->
+    Seen = maps:get(seen, C, []),
+    case lists:member(N, Seen) of
+	true -> error;
+	false ->
+	    case frng(maps:get(expr, L), C#{seen => [N | Seen]}) of
+		{ok, R} ->
+		    {ok, fclamp(R)};                 % stored, so wrapped
+		error -> error
+	    end
+    end.
+
+floor_div(A, B) when B > 0 ->
+    case A rem B of
+	0 -> A div B;
+	_ when A < 0 -> A div B - 1;
+	_ -> A div B
+    end.
+
+%% A float literal as the Q16.16 the runtime gets: IEEE bits, correctly
+%% rounded (csp_cc's own conversion), then to Q16.16.
+flit({'-', _, X}) ->
+    case flit(X) of
+	{ok, Q} -> {ok, -Q};
+	error -> error
+    end;
+flit({'FLT', _, "-" ++ S}) ->
+    case flit({'FLT', 0, S}) of
+	{ok, Q} -> {ok, -Q};
+	error -> error
+    end;
+flit({'FLT', _, S}) ->
+    try {ok, csp_cc:t(fix_from_ieee, [csp_cc:t(fltbits, [S])])}
+    catch _:_ -> error
+    end;
+flit(_) -> error.
+
+%% Q16.16 raw as an exact decimal: k / 2^16 = k * 5^16 / 10^16.
+fdec(Q) ->
+    Sign = case Q < 0 of true -> "-"; false -> "" end,
+    A = abs(Q),
+    I = integer_to_list(A bsr 16),
+    F0 = integer_to_list((A band 16#ffff) * 152587890625),   % 5^16
+    F1 = lists:duplicate(16 - length(F0), $0) ++ F0,
+    F = case string:trim(F1, trailing, "0") of
+	    "" -> "0";
+	    T -> T
+	end,
+    Sign ++ I ++ "." ++ F.
+
+init_text(#{float := true, init := Q}) -> fdec(Q);
+init_text(#{init := V}) -> integer_to_list(V).
+
+%%% ------------------------------------------------------------- faults
+%%%
+%%% FAULTS. `#annotate varp X stuck0=true delay=3' gives the input X fault
+%%% modes. The world then has X.true, the value the sensor should give -- an
+%%% input of its own, which `#annotate varp inputs' constrains and a property
+%%% may name -- and X is what the program reads: X.true unless a fault is
+%%% active. Per mode two bits: ALLOWED, frozen for the run (u_fa_X_m), and
+%%% ACTIVE (u_ff_X_m), which may only be on when allowed, may come in any
+%%% step and then stays (noise: chosen again every step). At most `faults
+%%% max=K' (default 1) are allowed. Allowed rather than active is what makes
+%%% "the property can break with these allowed" monotone in the set.
+%%%
+%%%   stuck0, stuck1     digital: reads 0, 1           stuck=V   reads V
+%%%   frozen             what it read the step before the fault, from then on
+%%%   invert             digital: !X.true
+%%%   offset=D           X.true + D, inside the input's range
+%%%   drift=R            X.true + an offset moving at most R a step from 0
+%%%   noise              anything, every step
+%%%   delay=N            X.true N steps late
+%%%   min=A max=B        no fault: the range of X.true
+%%%
+%%% When several are active the first in this order wins: noise, stuck0,
+%%% stuck1, stuck, frozen; then drift, offset, invert, delay apply to
+%%% X.true in turn, delay first.
+-define(FAULT_ORDER, ["noise", "stuck0", "stuck1", "stuck", "frozen",
+		      "drift", "offset", "invert", "delay"]).
+
+kv_value(true)                 -> true;         % a bare key: `noise'
+kv_value({'WORD', _, "true"})  -> true;
+kv_value({'WORD', _, "false"}) -> false;
+kv_value({'INT', _, S}) ->
+    case num_of(S) of
+	{ok, V} -> V;
+	none -> {bad, S}
+    end;
+kv_value({'-', _, {'INT', _, S}}) ->
+    case num_of(S) of
+	{ok, V} -> -V;
+	none -> {bad, S}
+    end;
+kv_value(V) -> {bad, V}.
+
+fname(K, X, M) -> varp_name("u_" ++ K ++ "_" ++ X ++ "_" ++ M).
+
+%% `#annotate varp X hidden' (or hidden=1): X is not shown in a trace.
+hidden(C) ->
+    [X || {X, Ms, _} <- maps:get(faults, C),
+	  lists:member(proplists:get_value("hidden", Ms, false), [true, 1])].
+
+%% The fault annotations checked, X.true made a signal, and every
+%% property's X.true read as it: `fmodes' [{X, [{Mode, Value}]}] in the
+%% order the modes nest, `franges' [{X, Min, Max}].
+faults(C = #{faults := []}) -> C#{fmodes => [], franges => []};
+faults(C) ->
+    Sigs = maps:get(sigs, C),
+    Written = [T || #{target := T} <- maps:get(rules, C), is_list(T)],
+    Edges = lists:usort([N || #{guard := G, expr := E} <- maps:get(rules, C),
+			      N <- edge_args(G) ++ edge_args(E)]),
+    Fs = [fault_modes(X, Ms, Loc, Sigs, Written, Edges)
+	  || {X, Ms, Loc} <- maps:get(faults, C)],
+    Mode = [{X, Md} || {X, Md, _} <- Fs, Md =/= []],
+    True = fun(X) -> X ++ ".true" end,
+    Faulted = [X || {X, _} <- Mode],
+    Sigs1 = maps:merge(Sigs, maps:from_list([{True(X), maps:get(X, Sigs)}
+					     || X <- Faulted])),
+    Order = lists:append([[N | [True(N) || lists:member(N, Faulted)]]
+			  || N <- maps:get(order, C)]),
+    Props = [P#{expr := world(E, Faulted, maps:get(world, P, false))}
+	     || P = #{expr := E} <- maps:get(props, C)],
+    C#{sigs := Sigs1, order := Order, props := Props, fmodes => Mode,
+       franges => [{X, R} || {X, _, R} <- Fs, R =/= none],
+       fault_max := case maps:get(fault_max, C) of
+			undefined -> 1;
+			K -> K
+		    end}.
+
+%% X.true in a property: the world's X when X has faults, else X itself --
+%% with no fault the two are the same. An `inputs' annotation is about the
+%% world: its X is X.true.
+world({field, L, {part, _, {'WORD', _, X}, {'WORD', _, "true"}}}, Faulted, _) ->
+    case lists:member(X, Faulted) of
+	true  -> {field, L, {'WORD', L, X ++ ".true"}};
+	false -> {field, L, {'WORD', L, X}}
+    end;
+world({field, L, {'WORD', L2, X}}, Faulted, true) ->
+    case lists:member(X, Faulted) of
+	true  -> {field, L, {'WORD', L2, X ++ ".true"}};
+	false -> {field, L, {'WORD', L2, X}}
+    end;
+world(T, Fs, W) when is_tuple(T) ->
+    list_to_tuple([world(E, Fs, W) || E <- tuple_to_list(T)]);
+world(L, Fs, W) when is_list(L), L =/= [], not is_integer(hd(L)) ->
+    [world(E, Fs, W) || E <- L];
+world(X, _Fs, _W) -> X.
+
+fault_modes(X, Ms0, Loc, Sigs, Written, Edges) ->
+    Ms = [KV || KV = {K, _} <- Ms0, K =/= "hidden"],
+    case Ms of
+	[] -> {X, [], none};                   % `hidden' alone: see hidden/1
+	_ -> fault_modes1(X, Ms, Loc, Sigs, Written, Edges)
+    end.
+
+fault_modes1(X, Ms, Loc, Sigs, Written, Edges) ->
+    Bad = fun(Why) -> throw({varp_annotate, Loc, "faults", Why}) end,
+    Sig = case maps:find(X, Sigs) of
+	      {ok, S} -> S;
+	      error -> Bad({not_modelled, X, [X]})
+	  end,
+    Kind = maps:get(kind, Sig),
+    lists:member(Kind, [digital, analog, variable]) orelse
+	Bad({not_an_input, X}),
+    not maps:get(float, Sig, false) orelse Bad({float, X}),
+    not lists:member(X, Written) orelse Bad({written, X}),
+    not lists:member(X, Edges) orelse Bad({edge_pin, X}),
+    Digital = maps:get(width, Sig) =:= 1,
+    Ok = fun("stuck0", true) -> Digital;
+	    ("stuck1", true) -> Digital;
+	    ("invert", true) -> Digital;
+	    ("stuck", V) -> is_integer(V);
+	    ("offset", V) -> is_integer(V) andalso not Digital;
+	    ("drift", V) -> is_integer(V) andalso V > 0 andalso not Digital;
+	    ("delay", V) -> is_integer(V) andalso V > 0 andalso V =< 16;
+	    ("frozen", true) -> true;
+	    ("noise", true) -> true;
+	    (_, _) -> false
+	 end,
+    Modes = [{M, V} || {M, V} <- Ms, M =/= "min", M =/= "max", V =/= false],
+    [Ok(M, V) orelse Bad({syntax, M}) || {M, V} <- Modes],
+    Range = case {proplists:get_value("min", Ms), proplists:get_value("max", Ms)} of
+		{undefined, undefined} -> none;
+		{Lo, Hi} -> {Lo, Hi}
+	    end,
+    Ordered = [{M, V} || M <- ?FAULT_ORDER, {M1, V} <- Modes, M1 =:= M],
+    {X, Ordered, Range}.
+
+%% What the faults add to the system: the bits, the helpers some modes keep,
+%% the budget, and X as X.true seen through the active ones.
+fault_block(C) ->
+    case maps:get(fmodes, C, []) of
+	[] -> range_block(C);
+	Fs ->
+	    Sigs = maps:get(sigs, C),
+	    Bits = [{X, M} || {X, Ms} <- Fs, {M, _} <- Ms],
+	    ["\n    // ---- faults: allowed for the run, active from some step on\n",
+	     "    state ", lists:join(", ", [[fname("fa", X, M), ":1, ",
+					     fname("ff", X, M), ":1"]
+					    || {X, M} <- Bits]), ";\n",
+	     [fault_helpers(X, Ms, maps:get(X, Sigs)) || {X, Ms} <- Fs],
+	     [["    next  next(", fname("fa", X, M), ") == ", fname("fa", X, M), ";\n",
+	       "    assume ", fname("ff", X, M), " <= ", fname("fa", X, M), ";\n",
+	       case M of
+		   "noise" -> "";
+		   _ -> ["    next  next(", fname("ff", X, M), ") >= ",
+			 fname("ff", X, M), ";\n"]
+	       end] || {X, M} <- Bits],
+	     "    assume [LTE ", integer_to_list(maps:get(fault_max, C)), "](",
+	     lists:join(", ", [[fname("fa", X, M), " == 1"] || {X, M} <- Bits]),
+	     ");\n",
+	     [["    assume ", varp_name(X), " == ",
+	       seen(X, Ms, maps:get(X, Sigs)), ";\n"] || {X, Ms} <- Fs],
+	     range_block(C)]
+    end.
+
+range_block(C) ->
+    [["    assume ", varp_name(N), " >= ", integer_to_list(Lo), " and ",
+      varp_name(N), " <= ", integer_to_list(Hi), ";\n"]
+     || {X, {Lo0, Hi0}} <- maps:get(franges, C, []),
+	N <- [world_name(X, C)],
+	{Lo, Hi} <- [{default(Lo0, 0), default(Hi0, (1 bsl 31) - 1)}]].
+
+default(undefined, D) -> D;
+default(V, _) -> V.
+
+world_name(X, C) ->
+    case lists:keymember(X, 1, maps:get(fmodes, C, [])) of
+	true  -> X ++ ".true";
+	false -> X
+    end.
+
+%% The states and inputs some modes need: a delay line, the value frozen,
+%% the drift's offset, the noise.
+fault_helpers(X, Ms, Sig) ->
+    W = maps:get(width, Sig),
+    Ty = decl_type(Sig),
+    T = varp_name(X ++ ".true"),
+    Max = integer_to_list((1 bsl W) - 1),
+    [case M of
+	 "delay" ->
+	     Ds = [varp_name("u_dl_" ++ X ++ "_" ++ integer_to_list(I))
+		   || I <- lists:seq(1, V)],
+	     %% as if X.true had always been what it is at the start
+	     ["    state ", lists:join(", ", [[D, ":", Ty] || D <- Ds]), ";\n",
+	      [["    init  ", D, " == ", T, ";\n"] || D <- Ds],
+	      "    next  next(", hd(Ds), ") == ", T, ";\n",
+	      [["    next  next(", B, ") == ", A, ";\n"]
+	       || {A, B} <- lists:zip(lists:droplast(Ds), tl(Ds))]];
+	 "frozen" ->
+	     H = varp_name("u_hd_" ++ X),
+	     ["    state ", H, ":", Ty, ";\n",
+	      "    next  next(", H, ") == (", fname("ff", X, M), " == 1 ? ", H,
+	      " : ", varp_name(X), ");\n"];
+	 "drift" ->
+	     D = varp_name("u_dr_" ++ X),
+	     R = integer_to_list(V),
+	     ["    state ", D, ":", integer_to_list(W + 1), "/signed;\n",
+	      "    init  ", D, " == 0;\n",
+	      "    next  next(", D, ") <= ", D, " + ", R, " and next(", D,
+	      ") >= ", D, " - ", R, " and next(", D, ") <= ", Max,
+	      " and next(", D, ") >= -", Max, ";\n"];
+	 "noise" ->
+	     ["    input ", varp_name("u_nz_" ++ X), ":", Ty, ";\n"];
+	 _ -> ""
+     end || {M, V} <- Ms].
+
+%% X as the program reads it: the first active override, else X.true
+%% through the transforms that are active.
+seen(X, Ms, Sig) ->
+    W = maps:get(width, Sig),
+    Max = integer_to_list((1 bsl W) - 1),
+    Clamp = fun(E) -> ["((", E, ") < 0 ? 0 : ((", E, ") > ", Max, " ? ", Max,
+		       " : (", E, ")))"] end,
+    On = fun(M) -> [fname("ff", X, M), " == 1"] end,
+    Base = lists:foldl(
+	     fun({"delay", N}, E) ->
+		     ["(", On("delay"), " ? ", varp_name("u_dl_" ++ X ++ "_" ++
+							   integer_to_list(N)),
+		      " : ", E, ")"];
+		({"invert", _}, E) -> ["(", On("invert"), " ? 1 - ", E, " : ", E, ")"];
+		({"offset", D}, E) ->
+		     Add = case D < 0 of
+			       true  -> [E, " - ", integer_to_list(-D)];
+			       false -> [E, " + ", integer_to_list(D)]
+			   end,
+		     ["(", On("offset"), " ? ", Clamp(Add), " : ", E, ")"];
+		({"drift", _}, E) ->
+		     ["(", On("drift"), " ? ", Clamp([E, " + ", varp_name("u_dr_" ++ X)]),
+		      " : ", E, ")"];
+		(_, E) -> E
+	     end, varp_name(X ++ ".true"), lists:reverse(Ms)),
+    lists:foldl(
+      fun({"noise", _}, E) -> ["(", On("noise"), " ? ", varp_name("u_nz_" ++ X), " : ", E, ")"];
+	 ({"stuck0", _}, E) -> ["(", On("stuck0"), " ? 0 : ", E, ")"];
+	 ({"stuck1", _}, E) -> ["(", On("stuck1"), " ? 1 : ", E, ")"];
+	 ({"stuck", V}, E) -> ["(", On("stuck"), " ? ", integer_to_list(V), " : ", E, ")"];
+	 ({"frozen", _}, E) -> ["(", On("frozen"), " ? ", varp_name("u_hd_" ++ X), " : ", E, ")"];
+	 (_, E) -> E
+      end, Base, lists:reverse(Ms)).
 
 %%% ------------------------------------------------------------ objects
 %%%
@@ -467,24 +936,59 @@ int(T) ->
 %% "--property <name>_reach" -- as bmc/3 answers it, a trace by the
 %% program's names, or a proof. The model is asked first whether it runs at
 %% all: one with no transitions has no trace, and induction proves anything
-%% about it. That is `no_transitions'.
+%% about it. That is `{no_transitions, Blame}', Blame the assumptions
+%% written by hand that make it so -- see blame/4.
 prove(M, Prop, K, Timeout, VarpSh) ->
     prove(M, Prop, K, Timeout, VarpSh, fun(_) -> ok end).
 
 %% Tell: as bmc/4.
 prove(M = #{text := Text}, Prop, K, Timeout, VarpSh, Tell) ->
     T = " --timeout " ++ integer_to_list(Timeout) ++ " bmc ",
-    case bmc(Text, T ++ "--runs --k-min 2 --k-max 2 --trace false", VarpSh, Tell) of
-	{found, _, _} ->
+    case runs(Text, T, VarpSh, Tell) of
+	true ->
 	    named(bmc(Text, T ++ "--induction " ++ Prop ++ " --k-max " ++
 			  integer_to_list(K), VarpSh, Tell), M);
-	{none, _} -> no_transitions;
+	false -> {no_transitions, blame(Text, T, VarpSh, Tell)};
 	Error -> Error
     end.
 
-%% A trace's columns by the program's names: varp writes s1.X as s1_X.
-named({found, K, Rows}, #{names := Ns}) ->
-    {found, K, [[{maps:get(C, Ns, C), V} || {C, V} <- R] || R <- Rows]};
+runs(Text, T, VarpSh, Tell) ->
+    case bmc(Text, T ++ "--runs --k-min 2 --k-max 2 --trace false", VarpSh, Tell) of
+	{found, _, _} -> true;
+	{none, _} -> false;
+	Error -> Error
+    end.
+
+%% Which of the assumptions written by hand -- `#annotate varp assume' and
+%% `inputs', the solver's every-cycle lines -- leave the model without a
+%% run: each one that, taken out alone, lets it run, by the note it is
+%% written with ("line 24: [LTE 1](!B1, !B2, !B3)"). When no single one
+%% does, all of them, if together they do; [] when the rules themselves
+%% have no run.
+blame(Text, T, VarpSh, Tell) ->
+    Ls = string:split(Text, "\n", all),
+    Hand = [L || L <- Ls, string:prefix(L, "    assume    ") =/= nomatch],
+    Without = fun(Out) -> runs(lists:join("\n", Ls -- Out), T, VarpSh, Tell) end,
+    case [L || L <- Hand, Without([L]) =:= true] of
+	[] when Hand =/= [] ->
+	    case Without(Hand) of
+		true -> notes(Hand);
+		_ -> []
+	    end;
+	One -> notes(One)
+    end.
+
+%% The notes, each once: an `inputs' line is several assumptions.
+notes(Ls) ->
+    lists:usort([string:trim(N) || L <- Ls,
+				   [_, N] <- [string:split(L, ";   // ")]]).
+
+%% A trace's columns by the program's names: varp writes s1.X as s1_X. One
+%% `#annotate varp X hidden' is left out.
+named({found, K, Rows}, M = #{names := Ns}) ->
+    Hidden = maps:get(hidden, M, []),
+    {found, K, [[{N, V} || {C, V} <- R, N <- [maps:get(C, Ns, C)],
+			   not lists:member(N, Hidden)] || R <- Rows]};
 named(R, _M) -> R.
 
 tmp_dir() ->
@@ -538,7 +1042,11 @@ cell("-") -> '-';
 cell(V) ->
     case string:to_integer(V) of
 	{I, ""} -> I;
-	_       -> V
+	_ ->
+	    case string:to_float(V) of
+		{F, ""} -> F;
+		_ -> V
+	    end
     end.
 
 tail(Out) ->
@@ -574,6 +1082,7 @@ collect(Ast, Top, Opts) ->
     C = #{sigs => #{}, order => [], states => [], rules => [], blocks => [],
 	  consts => #{}, locals => #{}, lorder => [], bufs => #{}, props => [],
 	  timers => [], top => Top, file => Top, scope => "", insts => [],
+	  faults => [], fault_max => proplists:get_value(fault_max, Opts),
 	  params => proplists:get_value(params, Opts, free)},
     finish(cycle_assumes(proplists:get_value(cycle_assumes, Opts, []),
 			 question(proplists:get_value(reach, Opts),
@@ -624,15 +1133,15 @@ item({'end', _Ln}, C = #{blocks := Bs}) ->
 %% A #constant or #define is a compile-time number: a varp `define'. Note the
 %% arities -- #constant has an array slot, #define has neither type nor width.
 item({constant, _Ln, {'WORD', _, Name}, scalar, _Res, _Opts, Expr}, C) ->
-    add_const(Name, Expr, C);
+    add_fconst(Name, Expr, add_const(Name, Expr, C));
 item({define, _Ln, {'WORD', _, Name}, Expr}, C) ->
-    add_const(Name, Expr, C);
+    add_fconst(Name, Expr, add_const(Name, Expr, C));
 
 %% A #param is a setting, frozen for the run but free across runs (see the top).
-%% A float one is left out, and whatever reads it is not translated.
+%% A float one is Q16.16, see FLOATS.
 item({param, _Ln, {'WORD', _, Name}, Res, Opts, Expr}, C) ->
     case {maps:get(params, C), proplists:get_value(type, Opts)} of
-	{_, float} -> C;
+	{fixed, float} -> add_fconst(Name, Expr, C);
 	{fixed, _} -> add_const(Name, Expr, C);
 	{free, _}  -> add_sig(Name, param, Res, Opts, Expr, C)
     end;
@@ -640,7 +1149,6 @@ item({param, _Ln, {'WORD', _, Name}, Res, Opts, Expr}, C) ->
 item({Kind, _Ln, {'WORD', _, Name}, scalar, Res, Opts, Expr}, C)
   when Kind =:= digital; Kind =:= analog; Kind =:= variable ->
     case proplists:get_value(type, Opts) of
-	float  -> C;
 	string -> C;
 	_      -> add_sig(Name, Kind, Res, Opts, Expr, C)
     end;
@@ -650,10 +1158,10 @@ item({Kind, _Ln, {'WORD', _, Name}, scalar, Res, Opts, Expr}, C)
 item({local, _Ln, {'WORD', _, Name}, Res, Opts, Expr}, C)
   when Expr =/= undefined ->
     case proplists:get_value(type, Opts) of
-	T when T =:= float; T =:= string -> C;
-	_ ->
+	string -> C;
+	T ->
 	    L = #{expr => Expr, width => width_of(local, Res),
-		  signed => signed_of(local, Res, Opts)},
+		  signed => signed_of(local, Res, Opts), float => T =:= float},
 	    C#{locals := maps:put(Name, L, maps:get(locals, C)),
 	       lorder := maps:get(lorder, C) ++ [Name]}
     end;
@@ -683,8 +1191,26 @@ item({rule, Ln, Assigns, Guard}, C) ->
 item({annotate, Ln, {'WORD', _, "varp"}, {'WORD', _, "inputs"}, {'STR', _, S}}, C) ->
     F = imported(C),
     C#{props := maps:get(props, C) ++
-           [#{kind => "cycle", text => T, line => Ln, file => F,
+           [#{kind => "cycle", text => T, line => Ln, file => F, world => true,
               expr => prop_expr("reach", T, Ln, F)} || T <- inputs(S, Ln, F)]};
+%% FAULTS, see fault_modes/1: `#annotate varp Enable stuck0=true delay=3',
+%% and the budget `#annotate varp faults max=1'.
+item({annotate, Ln, {'WORD', _, "varp"}, {'WORD', _, "faults"}, KVs}, C)
+  when is_list(KVs) ->
+    case [V || {{'WORD', _, "max"}, {'INT', _, V}} <- KVs] of
+	[K] when length(KVs) =:= 1 ->
+	    case maps:get(fault_max, C) of
+		undefined -> C#{fault_max := list_to_integer(K)};
+		_ -> C                          % asked from outside: it wins
+	    end;
+	_ -> throw({varp_annotate, loc_text(Ln, imported(C)), "faults",
+		    {syntax, "faults max=K"}})
+    end;
+item({annotate, Ln, {'WORD', _, "varp"}, {'WORD', _, X}, KVs}, C)
+  when is_list(KVs) ->
+    F = imported(C),
+    Ms = [{K, kv_value(V)} || {{'WORD', _, K}, V} <- KVs],
+    C#{faults := maps:get(faults, C) ++ [{X, Ms, loc_text(Ln, F)}]};
 item({annotate, Ln, {'WORD', _, "varp"}, {'WORD', _, Kind}, {'STR', _, S}}, C) ->
     F = imported(C),
     lists:member(Kind, ["invariant", "assume", "reach", "eventually"]) orelse
@@ -725,6 +1251,7 @@ inputs(S, Ln, F) ->
                   end,
     Names =/= [] orelse Bad({syntax, "no names"}),
     Low = lists:member("low", Cs),
+    not (Low andalso lists:member("high", Cs)) orelse Bad({syntax, "low and high"}),
     Held = fun(X) when Low -> "!" ++ X; (X) -> X end,
     Press = fun(X) when Low -> "falling(" ++ X ++ ")"; (X) -> "rising(" ++ X ++ ")" end,
     Release = fun(X) when Low -> "rising(" ++ X ++ ")"; (X) -> "falling(" ++ X ++ ")" end,
@@ -739,7 +1266,7 @@ inputs(S, Ln, F) ->
              lists:flatten(["[", maps:get(Op, Qs), " ", N, "](",
                             lists:join(", ", [Arg(X) || X <- Names]), ")"]);
          nomatch -> Bad({syntax, Cnt})
-     end || Cnt <- Cs, Cnt =/= "low"].
+     end || Cnt <- Cs, Cnt =/= "low", Cnt =/= "high"].
 
 %% Split at the commas that are not inside parentheses.
 args(S) -> args(S, 0, [], []).
@@ -830,7 +1357,35 @@ add_const(Name, Expr, C) ->
 	none    -> C
     end.
 
+%% A float constant: a literal, its Q16.16 bits. One an integer already
+%% took is left alone.
+add_fconst(Name, Expr, C) ->
+    case {maps:is_key(Name, maps:get(consts, C)), flit(Expr)} of
+	{false, {ok, Q}} ->
+	    C#{fconsts => maps:put(Name, Q, maps:get(fconsts, C, #{}))};
+	_ -> C
+    end.
+
+add_sig(Name, Kind, Res, Opts, Expr, C) when Kind =/= digital ->
+    case proplists:get_value(type, Opts) of
+	float ->
+	    Sig = #{kind => Kind, width => 32, signed => true, float => true,
+		    dir => proplists:get_value(dir, Opts, undefined), rest => 0,
+		    init => case flit(Expr) of
+				{ok, Q} -> Q;
+				error -> case const_of(Expr) of
+					     {ok, V} -> V * 65536;
+					     none -> 0
+					 end
+			    end},
+	    C#{sigs  := maps:put(Name, Sig, maps:get(sigs, C)),
+	       order := maps:get(order, C) ++ [Name]};
+	_ -> add_sig1(Name, Kind, Res, Opts, Expr, C)
+    end;
 add_sig(Name, Kind, Res, Opts, Expr, C) ->
+    add_sig1(Name, Kind, Res, Opts, Expr, C).
+
+add_sig1(Name, Kind, Res, Opts, Expr, C) ->
     Sig = #{kind   => Kind,
 	    width  => width_of(Kind, Res),
 	    signed => signed_of(Kind, Res, Opts),
@@ -893,6 +1448,7 @@ loc_id(Ln, File) ->
 %% `X' or `X.part' -- the latter is not modellable, and is kept as a tagged name
 %% so the rule can be recognised and its target set free.
 target_name({field, _, {'WORD', _, Name}})               -> Name;
+target_name({field, _, {part, _, {'WORD', _, N}, {'WORD', _, P}}}) -> {part, N, P};
 target_name({field, _, {part, _, {'WORD', _, N}, _P}})    -> {part, N};
 target_name(Other)                                        -> {other, Other}.
 
@@ -940,7 +1496,8 @@ signed_of(_Kind, _Res, [])                     -> true.
 
 %%% After the walk: work out which signals are WRITTEN, and which of those can
 %%% be modelled at all.
-finish(C00) ->
+finish(C000) ->
+    C00 = faults(C000),
     C0 = timers(C00),
     Written = lists:usort([T || #{target := T} <- maps:get(rules, C0),
 				is_list(T)]),
@@ -961,6 +1518,7 @@ finish(C00) ->
 			    not storable(E, maps:get(T, Sigs), C)]),
     C#{written => Written, free => Bad,
        edges => edges(Rules, Written, Sigs),
+       vedges => vedges(Rules, Written, Sigs),
        skipped => [R || R = #{target := T} <- Rules, T =/= "State",
 			not modelled_write(R, Sigs, C)]}.
 
@@ -970,6 +1528,7 @@ modelled_write(#{target := T, expr := E}, _Sigs, C) when is_list(T),
 	true  -> translatable(E, C);
 	false -> modelled_write1(T, E, C)
     end;
+modelled_write(#{target := {part, T, "period"}}, _Sigs, C) -> dyn_period(T, C);
 modelled_write(_R, _Sigs, _C) -> false.
 
 modelled_write1(T, E, C) ->
@@ -982,9 +1541,59 @@ modelled_write1(T, E, C) ->
 %% The timers whose period is a number -- a literal, a #define, a #param taken
 %% at its value -- as [{Name, Period, On}]. Any other is not modelled, and
 %% reading it is not translated.
+%%
+%% A rule writing `T.period' makes the period a state of its own, u_per_T
+%% (periods: #{T => {Lo, Max}}, the declared one among them). The runtime
+%% compares the time that has passed with the committed period in the next
+%% input sweep and does not start the timer over: a running timer whose
+%% period is cut below what has passed fires in the next cycle. A write that
+%% does not translate, that may be negative or wider than the 28 bits the
+%% period has, or that reads a written period, leaves the timer out -- not
+%% modelled, as one with a period that is not a number.
 timers(C) ->
-    C#{timers := [{N, P, On} || {N, E, On} <- maps:get(timers, C),
-				{ok, {P, P}} <- [rng(E, C)], P > 0]}.
+    Ts = [{N, P, On} || {N, E, On} <- maps:get(timers, C),
+			{ok, {P, P}} <- [rng(E, C)], P > 0],
+    Ws = [{T, E} || #{target := {part, T, "period"}, expr := E}
+			<- maps:get(rules, C)],
+    Dyn = lists:usort([T || {T, _} <- Ws, lists:keymember(T, 1, Ts)]),
+    C1 = C#{timers := Ts, periods => maps:from_list([{T, pending} || T <- Dyn])},
+    Rs = [{T, [rng(E, C1) || {T1, E} <- Ws, T1 =:= T]} || T <- Dyn],
+    Ok = [{T, Range} || {T, Range} <- Rs,
+			lists:all(fun({ok, {Lo, Hi}}) -> Lo >= 0 andalso Hi < 1 bsl 28;
+				     (error) -> false
+				  end, Range)],
+    Periods = maps:from_list(
+		[{T, {lists:min([P | [Lo || {ok, {Lo, _}} <- Range]]),
+		      lists:max([P | [Hi || {ok, {_, Hi}} <- Range]])}}
+		 || {T, Range} <- Ok, {T1, P, _} <- Ts, T1 =:= T]),
+    C#{timers := [X || X = {T, _, _} <- Ts,
+		       not lists:member(T, Dyn) orelse maps:is_key(T, Periods)],
+       periods => Periods}.
+
+periods(C) -> maps:get(periods, C, #{}).
+
+%% Is T's period written by a rule?
+dyn_period(T, C) ->
+    case maps:find(T, periods(C)) of
+	{ok, {_, _}} -> true;
+	_ -> false
+    end.
+
+%% The largest period T can have.
+per_max(T, P, C) ->
+    case maps:find(T, periods(C)) of
+	{ok, {_, Max}} -> Max;
+	_ -> P
+    end.
+
+%% T's period as the model reads it: the number, or u_per_T -- in a reach
+%% the value before the cycle.
+per_text(T, P, C) ->
+    case {dyn_period(T, C), maps:get(cycle, C, false)} of
+	{false, _} -> integer_to_list(P);
+	{true, false} -> tname("per", T);
+	{true, true} -> "u_p_" ++ tname("per", T)
+    end.
 
 timer(N, C) ->
     case lists:keyfind(N, 1, maps:get(timers, C)) of
@@ -1021,6 +1630,19 @@ edges(Rules, Written, Sigs) ->
 		      not lists:member(N, Written),
 		      maps:is_key(N, Sigs)]).
 
+%%% An EDGE VARIABLE is a variable a rule writes and some rule reads with
+%%% rising() or falling(): its truth changed at the last commit, so the rules
+%%% read the new value in the cycle the edge is seen. The model keeps last
+%%% cycle's value as the state `u_e_<var>', equal to it at INIT (no edge
+%%% there): next(u_e_X) == X, and rising(X) is u_e_X == 0 and X != 0.
+vedges(Rules, Written, Sigs) ->
+    lists:usort([N || #{guard := G, expr := E} <- Rules,
+		      N <- edge_args(G) ++ edge_args(E),
+		      lists:member(N, Written),
+		      maps:is_key(N, Sigs)]).
+
+prev(N) -> varp_name("u_e_" ++ N).
+
 edge_args({call, _, {'WORD', _, F}, [{field, _, {'WORD', _, N}}]})
   when F =:= "rising"; F =:= "falling" -> [N];
 edge_args(T) when is_tuple(T) -> edge_args(tuple_to_list(T));
@@ -1056,11 +1678,8 @@ unmodelled(E, C) ->
 			   is_builtin_state(N) orelse N =:= "State")]).
 
 %% A value can be stored when it translates and wraps into the target.
-storable(E, Sig, C) ->
-    case rng(E, C) of
-	{ok, R} -> wrappable(R, Sig);
-	error   -> false
-    end.
+storable(E, #{float := true}, C) -> frng(E, C) =/= error;
+storable(E, _Sig, C) -> rng(E, C) =/= error.
 
 %%% Replace what we cannot translate in a guard -- timeout(), a part, a call, a hole --
 %%% with a fresh free input. The transition then becomes POSSIBLE rather than
@@ -1136,20 +1755,27 @@ translatable(E, C) -> rng(E, C) =/= error.
 %%% {ok, {Lo, Hi}}: every value the expression can have, from the declared
 %%% widths -- or `error' when it cannot be translated at all. One walk answers
 %%% both, so "translatable" and "has a known range" cannot drift apart.
+%%% A float value has none: it is Q16.16, see frng/2, and only a comparison
+%%% or trunc() / round() of one is an integer.
+rng(E, C) ->
+    case is_flt(E, C) of
+	true -> error;
+	false -> rng0(E, C)
+    end.
 
 
-rng({abstracted, _N, _G}, _C) -> {ok, {0, 1}};
-rng({card, _Q, _N, Es}, C) ->
+rng0({abstracted, _N, _G}, _C) -> {ok, {0, 1}};
+rng0({card, _Q, _N, Es}, C) ->
     case lists:all(fun(E) -> rng(E, C) =/= error end, Es) of
 	true  -> {ok, {0, 1}};
 	false -> error
     end;
-rng({'INT', _, S}, _C) ->
+rng0({'INT', _, S}, _C) ->
     case num_of(S) of
 	{ok, V} -> {ok, {V, V}};
 	none    -> error
     end;
-rng({field, _, {'WORD', _, N}}, C) ->
+rng0({field, _, {'WORD', _, N}}, C) ->
     Sigs = maps:get(sigs, C),
     Consts = maps:get(consts, C),
     Locals = maps:get(locals, C),
@@ -1168,42 +1794,94 @@ rng({field, _, {'WORD', _, N}}, C) ->
 		    end
 	    end
     end;
-rng({field, _, {part, _, {'WORD', _, T}, {'WORD', _, "period"}}}, C) ->
-    both(timer(T, C), {ok, 0}, fun({P, _}, _) -> {P, P} end);
-rng({field, _, {part, _, {'WORD', _, T}, {'WORD', _, "fired"}}}, C) ->
+rng0({field, _, {part, _, {'WORD', _, T}, {'WORD', _, "period"}}}, C) ->
+    case maps:find(T, periods(C)) of
+	{ok, pending} -> error;               % see timers/1
+	{ok, Range} -> {ok, Range};
+	error -> both(timer(T, C), {ok, 0}, fun({P, _}, _) -> {P, P} end)
+    end;
+rng0({field, _, {part, _, {'WORD', _, T}, {'WORD', _, "fired"}}}, C) ->
     both(timer(T, C), {ok, 0}, fun(_, _) -> {0, 1} end);
-rng({call, _, {'WORD', _, "timeout"}, [{field, _, {'WORD', _, T}}]}, C) ->
+rng0({call, _, {'WORD', _, "timeout"}, [{field, _, {'WORD', _, T}}]}, C) ->
     both(timer(T, C), {ok, 0}, fun(_, _) -> {0, 1} end);
-rng({call, _, {'WORD', _, "elapsed"}, [{field, _, {'WORD', _, T}}]}, C) ->
+rng0({call, _, {'WORD', _, "elapsed"}, [{field, _, {'WORD', _, T}}]}, C) ->
     both(timer(T, C), {ok, 0}, fun({P, _}, _) -> {0, P} end);
-rng({call, _, {'WORD', _, "after"}, [E]}, C) -> rng(E, C);
-rng({call, _, {'WORD', _, F}, [{field, _, {'WORD', _, N}}]}, C)
+rng0({call, _, {'WORD', _, "after"}, [E]}, C) -> rng(E, C);
+rng0({call, _, {'WORD', _, F}, [{field, _, {'WORD', _, N}}]}, C)
   when F =:= "rising"; F =:= "falling" ->
     case maps:find(N, maps:get(sigs, C)) of
 	{ok, #{kind := digital}} -> {ok, {0, 1}};
+	{ok, #{kind := variable}} -> {ok, {0, 1}};
 	_ -> error
     end;
-rng({field, _, {index, _, {'WORD', _, B}, Ix}}, C) ->
+rng0({field, _, {index, _, {'WORD', _, B}, Ix}}, C) ->
     case is_map_key(B, maps:get(bufs, C)) andalso rng(Ix, C) of
 	{ok, _} -> {ok, {0, 255}};
 	_       -> error
     end;
-rng({field, _, {part, _, {'WORD', _, B}, {'WORD', _, "rx"}}}, C) ->
+rng0({field, _, {part, _, {'WORD', _, B}, {'WORD', _, "rx"}}}, C) ->
     case is_map_key(B, maps:get(bufs, C)) of
 	true  -> {ok, {0, 1}};
 	false -> error
     end;
-rng({'!', _, M}, C) ->
+rng0({'!', _, M}, C) ->
     both(rng(M, C), {ok, {0, 0}}, fun(_, _) -> {0, 1} end);
-rng({'-', _, M}, C) ->
+rng0({'-', _, M}, C) ->
     both(rng(M, C), {ok, {0, 0}}, fun({Lo, Hi}, _) -> {-Hi, -Lo} end);
-rng({Op, _, L, R}, C) when ?IS_CMP(Op); ?IS_LOGIC(Op) ->
+rng0({Op, _, L = {call, _, {'WORD', _, "progress"}, _}, R}, C) when ?IS_CMP(Op) ->
+    case progress_cmp(L, R, C) of
+	{ok, _} -> {ok, {0, 1}};
+	error -> error
+    end;
+rng0({Op, _, L, R = {call, _, {'WORD', _, "progress"}, _}}, C) when ?IS_CMP(Op) ->
+    case progress_cmp(R, L, C) of
+	{ok, _} -> {ok, {0, 1}};
+	error -> error
+    end;
+rng0({Op, _, L, R}, C) when ?IS_CMP(Op) ->
+    case is_flt(L, C) orelse is_flt(R, C) of
+	true ->
+	    case {frng(L, C), frng(R, C)} of
+		{{ok, _}, {ok, _}} -> {ok, {0, 1}};
+		_ -> error
+	    end;
+	false -> both(rng(L, C), rng(R, C), fun(_, _) -> {0, 1} end)
+    end;
+rng0({call, _, {'WORD', _, F}, [E]}, C) when F =:= "trunc"; F =:= "round" ->
+    case is_flt(E, C) of
+	false -> rng(E, C);
+	true ->
+	    case frng(E, C) of
+		{ok, R} ->
+		    {Lo, Hi} = fclamp(R),
+		    {ok, {floor_div(Lo, 65536), -floor_div(-Hi, 65536)}};
+		error -> error
+	    end
+    end;
+rng0({call, _, {'WORD', _, "sign"}, [E]}, C) ->
+    case {is_flt(E, C), rng(E, C), frng(E, C)} of
+	{false, {ok, _}, _} -> {ok, {-1, 1}};
+	{true, _, {ok, _}} -> {ok, {-1, 1}};
+	_ -> error
+    end;
+rng0({call, _, {'WORD', _, F}, As}, C) when F =:= "min"; F =:= "max";
+					    F =:= "abs"; F =:= "clip" ->
+    case nfun_arity(F) =:= length(As) of
+	true ->
+	    Rs = [rng(A, C) || A <- As],
+	    case lists:member(error, Rs) of
+		false -> {ok, nfun_rng(F, [R || {ok, R} <- Rs])};
+		true -> error
+	    end;
+	false -> error
+    end;
+rng0({Op, _, L, R}, C) when ?IS_LOGIC(Op) ->
     both(rng(L, C), rng(R, C), fun(_, _) -> {0, 1} end);
-rng({'+', _, L, R}, C) ->
+rng0({'+', _, L, R}, C) ->
     both(rng(L, C), rng(R, C), fun({A, B}, {X, Y}) -> {A + X, B + Y} end);
-rng({'-', _, L, R}, C) ->
+rng0({'-', _, L, R}, C) ->
     both(rng(L, C), rng(R, C), fun({A, B}, {X, Y}) -> {A - Y, B - X} end);
-rng({'*', _, L, R}, C) ->
+rng0({'*', _, L, R}, C) ->
     both(rng(L, C), rng(R, C),
 	 fun({A, B}, {X, Y}) ->
 		 Ps = [A * X, A * Y, B * X, B * Y],
@@ -1212,7 +1890,7 @@ rng({'*', _, L, R}, C) ->
 %% varp's `%' takes unsigned operands only (a signed one is a function_clause
 %% in varp_arith:reminder), and C's sign rules would have to be spelled out --
 %% so both sides must be non-negative, and the divisor never zero.
-rng({'%', _, L, R}, C) ->
+rng0({'%', _, L, R}, C) ->
     case {rng(L, C), rng(R, C)} of
 	{{ok, {A, B}}, {ok, {X, Y}}} when A >= 0, X > 0 ->
 	    case vsigned(L, C) orelse vsigned(R, C) of
@@ -1231,7 +1909,7 @@ rng({'%', _, L, R}, C) ->
 %% reaches past 2^31 -- only an unsigned 32 bit one can, and one unsigned
 %% operand makes the operation unsigned -- else signed. Anything else is not
 %% translated.
-rng({Op, _, L, R}, C) when Op =:= '<<'; Op =:= '>>' ->
+rng0({Op, _, L, R}, C) when Op =:= '<<'; Op =:= '>>' ->
     case {rng(L, C), rng(R, C)} of
 	{{ok, {A, B}}, {ok, {K, K}}} when A >= 0, K >= 0, K =< 31 ->
 	    case Op of
@@ -1243,14 +1921,14 @@ rng({Op, _, L, R}, C) when Op =:= '<<'; Op =:= '>>' ->
 	    end;
 	_ -> error
     end;
-rng({Op, _, L, R}, C) when ?IS_BITS(Op) ->
+rng0({Op, _, L, R}, C) when ?IS_BITS(Op) ->
     case {rng(L, C), rng(R, C)} of
 	{{ok, {A, B} = RL}, {ok, {X, Y} = RR}}
 	  when A >= -(?U32 div 2), X >= -(?U32 div 2), B < ?U32, Y < ?U32 ->
 	    {ok, bits_range(Op, RL, RR)};
 	_ -> error
     end;
-rng(_Other, _C) ->
+rng0(_Other, _C) ->
     error.                            % calls, parts, arrays, ranges, floats
 
 both({ok, A}, {ok, B}, F) -> {ok, F(A, B)};
@@ -1282,10 +1960,9 @@ local_rng(N, C) ->
 	    L = maps:get(N, maps:get(locals, C)),
 	    case rng(maps:get(expr, L), C#{seen => [N | Seen]}) of
 		{ok, R} ->
-		    case {fits(R, L), wrappable(R, L)} of
-			{true, _}  -> {ok, R};
-			{_, true}  -> {ok, sig_range(L)};
-			{_, false} -> error
+		    case fits(R, L) of
+			true  -> {ok, R};
+			false -> {ok, sig_range(L)}       % stored, so wrapped
 		    end;
 		error -> error
 	    end
@@ -1295,11 +1972,59 @@ fits({Lo, Hi}, Sig) ->
     {TLo, THi} = sig_range(Sig),
     Lo >= TLo andalso Hi =< THi.
 
-%% One wrap at most in either direction: that is every `N + 1', `A - B' of the
-%% target's width and the like, and anything further is not translated.
-wrappable({Lo, Hi}, Sig = #{width := W}) ->
-    {TLo, THi} = sig_range(Sig),
-    Lo >= TLo - (1 bsl W) andalso Hi =< THi + (1 bsl W).
+%% progress(T) against a constant N/D. It is elapsed(T) / period -- a timer
+%% that is not running has run its period, and progress 1 -- so the
+%% comparison is D * elapsed(T) against N * period, in integers. That is
+%% EXACT in both builds when D is a power of two and period * D =< 65536
+%% for every period the timer can have: two different quotients e/p and N/D
+%% are then at least 1/(p*D) >= 2^-16 apart, more than Q16.16's truncation
+%% (floor(e*65536/p)) or IEEE's rounding can move one, and N/D itself is
+%% exact in both. Below 32768 ms, too, or Q16.16's e << 16 wraps; and a
+%% period of 0 divides by zero. Anything else is not translated.
+progress_cmp({call, _, _, [{field, _, {'WORD', _, T}}]}, K, C) ->
+    case {timer(T, C), frac(K)} of
+	{{ok, {P, _}}, {ok, {N, D}}} ->
+	    Lo = case maps:find(T, periods(C)) of
+		     {ok, {L, _}} -> L;
+		     _ -> P
+		 end,
+	    Max = per_max(T, P, C),
+	    case Lo >= 1 andalso Max < 32768 andalso Max * D =< 65536 andalso
+		D band (D - 1) =:= 0 of
+		true -> {ok, {T, P, N, D}};
+		false -> error
+	    end;
+	_ -> error
+    end;
+progress_cmp(_, _, _) -> error.
+
+%% A literal as N/D in lowest terms: 1, 0.75, -0.5.
+frac({'-', _, X}) ->
+    case frac(X) of
+	{ok, {N, D}} -> {ok, {-N, D}};
+	error -> error
+    end;
+frac({'INT', _, S}) ->
+    case num_of(S) of
+	{ok, V} -> {ok, {V, 1}};
+	none -> error
+    end;
+frac({'FLT', _, S}) ->
+    case re:run(S, "^(-?)([0-9]*)\\.([0-9]*)$", [{capture, all_but_first, list}]) of
+	{match, [Sg, I, F]} when I =/= "" orelse F =/= "" ->
+	    D0 = pow10(length(F)),
+	    N0 = list_to_integer("0" ++ I) * D0 + list_to_integer("0" ++ F),
+	    G = gcd(N0, D0),
+	    {ok, {case Sg of "-" -> -1; _ -> 1 end * (N0 div G), D0 div G}};
+	_ -> error
+    end;
+frac(_) -> error.
+
+pow10(0) -> 1;
+pow10(K) -> 10 * pow10(K - 1).
+
+gcd(A, 0) -> A;
+gcd(A, B) -> gcd(B, A rem B).
 
 %% Is the expression SIGNED in varp's typing? A subtraction or a signed vector
 %% anywhere in it makes it so, whatever its value -- and varp's `%' refuses
@@ -1336,6 +2061,7 @@ emit(In, C, _Opts) ->
      local_defs(C),
      "\n", init_item(C),
      "\n", transitions(C),
+     fault_block(C),
      "\n", properties(C),
      "}\n",
      footer(C)].
@@ -1404,7 +2130,8 @@ lemmas(C) ->
     Sigs = maps:get(sigs, C),
     Vs = [{varp_name(N), [maps:get(init, maps:get(N, Sigs)) | Vals(N)]}
 	  || N <- maps:get(order, C), lists:member(N, maps:get(written, C)),
-	     not lists:member(N, maps:get(free, C))],
+	     not lists:member(N, maps:get(free, C)),
+	     not maps:get(float, maps:get(N, Sigs), false)],
     %% a State starts in INIT and falls through to NORMAL
     Ss = [{"St", [0, 1 | Vals("State")]} |
 	  [{inst_st(I), [0, 1 | Vals(I ++ ".State")]} || I <- maps:get(insts, C)]],
@@ -1481,7 +2208,8 @@ cycle_types(C) ->
       [{inst_st(I), Sb} || I <- maps:get(insts, C)] ++
       [{varp_name(N), decl_type(S)} || {N, S} <- maps:to_list(Sigs)] ++
       lists:append([[{tname("run", T), "1"},
-		     {tname("el", T), integer_to_list(bits(P))}]
+		     {tname("el", T), integer_to_list(bits(per_max(T, P, C)))},
+		     {tname("per", T), integer_to_list(bits(per_max(T, P, C)))}]
 		    || {T, P, _} <- maps:get(timers, C)])).
 
 %% A name as a cycle reads it: a state's value before the cycle, an input's
@@ -1513,7 +2241,7 @@ tmac(Kind, T, C) ->
 	false -> [tname(Kind, T), "()"];
 	true ->
 	    {ok, {P0, _}} = timer(T, C),
-	    P = integer_to_list(P0),
+	    P = per_text(T, P0, C),
 	    Run = "u_p_" ++ tname("run", T),
 	    Sum = ["u_p_", tname("el", T), " + u_dt"],
 	    Fire = ["((", Run, " == 1) and (", Sum, " >= ", P, "))"],
@@ -1605,8 +2333,10 @@ consts(C) ->
      "define FAILSAFE ", integer_to_list(?FAILSAFE), ";\n",
      [["define ", N, " ", integer_to_list(V), ";\n"]
       || {N, V} <- number_states(C), state_has_name(N, C)],
-     [["define ", N, " ", integer_to_list(V), ";\n"]
-      || {N, V} <- lists:sort(maps:to_list(maps:get(consts, C)))]].
+     [["define ", varp_name(N), " ", integer_to_list(V), ";\n"]
+      || {N, V} <- lists:sort(maps:to_list(maps:get(consts, C)))],
+     [["define ", varp_name(N), " ", fdec(Q), ";\n"]
+      || {N, Q} <- lists:sort(maps:to_list(maps:get(fconsts, C, #{})))]].
 
 %% A state may be named only when nothing else claims the name.
 state_has_name(N, C) ->
@@ -1653,6 +2383,15 @@ decls(C) ->
 		group("state", Frozen, Sigs)]
      end,
      group("input", Inputs, Sigs),
+     case maps:get(vedges, C, []) of
+	 [] -> "";
+	 Ves -> ["    // edge variables: last cycle's value\n",
+		 "    state ",
+		 lists:join(", ", [[prev(N), ":", decl_type(maps:get(N, Sigs))]
+				   || N <- Ves]),
+		 ";\n",
+		 [["    init  ", prev(N), " == ", varp_name(N), ";\n"] || N <- Ves]]
+     end,
      case Edges of
 	 [] -> "";
 	 _  -> ["    // edge pins: what the rules read, and this cycle's sample
@@ -1672,7 +2411,12 @@ decls(C) ->
 	 Ts -> ["    // timers: running, and ms since started (period when not)\n"
 		"    state ",
 		lists:join(", ", [[tname("run", T), ":1, ", tname("el", T), ":",
-				   integer_to_list(bits(P))] || {T, P, _} <- Ts]),
+				   integer_to_list(bits(per_max(T, P, C))),
+				   case dyn_period(T, C) of
+				       true -> [", ", tname("per", T), ":",
+						integer_to_list(bits(per_max(T, P, C)))];
+				       false -> ""
+				   end] || {T, P, _} <- Ts]),
 		";\n"
 		"    // ms that pass before the step, the same for every timer\n"
 		"    input u_dt:", integer_to_list(bits(max_period(C))), ";\n"]
@@ -1685,7 +2429,7 @@ decls(C) ->
 		lists:join(", ", [[N, ":1"] || N <- Abs]), ";\n"]
      end].
 
-max_period(C) -> lists:max([P || {_, P, _} <- maps:get(timers, C)]).
+max_period(C) -> lists:max([per_max(T, P, C) || {T, P, _} <- maps:get(timers, C)]).
 
 %% The names of a timer's model: run, el, fire, on, elapsed.
 tname(Kind, T) -> "u_" ++ Kind ++ "_" ++ varp_name(T).
@@ -1701,7 +2445,7 @@ timer_defs(C) ->
 	     [begin
 		  Run = tname("run", T),
 		  Sum = [tname("el", T), " + u_dt"],
-		  Ps = integer_to_list(P),
+		  Ps = per_text(T, P, C),
 		  ["    define ", tname("fire", T), "() ((", Run, " == 1) and (",
 		   Sum, " >= ", Ps, "));\n"
 		   "    define ", tname("on", T), "() ((", Run,
@@ -1727,6 +2471,7 @@ group(Kw, Names, Sigs) ->
 		       || N <- Names]),
      ";\n"].
 
+decl_type(#{float := true})               -> "32/fixpoint";
 decl_type(#{width := W, signed := true})  -> [integer_to_list(W), "/signed"];
 decl_type(#{width := W, signed := false}) -> integer_to_list(W).
 
@@ -1747,7 +2492,8 @@ bits(N) -> trunc(math:ceil(math:log2(N + 1))).
 %%% calls another must come after it, so they are emitted callee first.
 local_defs(C) ->
     Locals = maps:get(locals, C),
-    Ok = [N || N <- maps:get(lorder, C), rng(field(N), C) =/= error],
+    Ok = [N || N <- maps:get(lorder, C),
+	       rng(field(N), C) =/= error orelse frng(field(N), C) =/= error],
     Order = lists:foldl(fun(N, Acc) -> local_dfs(N, Ok, C, Acc) end, [], Ok),
     case Order of
 	[] -> "";
@@ -1793,13 +2539,17 @@ init_item(C) ->
     ["    init  St == INIT",
      [[" and ", inst_st(I), " == INIT"] || I <- maps:get(insts, C)],
      [[" and ", varp_name(N), " == ",
-       integer_to_list(maps:get(init, maps:get(N, Sigs)))]
+       init_text(maps:get(N, Sigs))]
       || N <- Vs],
      [[" and ", varp_name(N), " == ",
        integer_to_list(maps:get(rest, maps:get(N, Sigs)))]
       || N <- maps:get(edges, C, [])],
      [[" and ", tname("run", T), " == ", run0(On), " and ", tname("el", T),
-       " == ", el0(P, On)] || {T, P, On} <- maps:get(timers, C)],
+       " == ", el0(P, On),
+       case dyn_period(T, C) of
+	   true -> [" and ", tname("per", T), " == ", integer_to_list(P)];
+	   false -> ""
+       end] || {T, P, On} <- maps:get(timers, C)],
      ";\n"].
 
 %% A timer declared `= 1' is started by the setup, before the INIT cycle.
@@ -1826,6 +2576,12 @@ transitions(C) ->
 	 Es -> ["    // ---- edge pins: the sample is what the rules read next\n",
 		[["    next  next(", varp_name(N), ") == ", sample(N), ";\n"]
 		 || N <- Es]]
+     end,
+     case maps:get(vedges, C, []) of
+	 [] -> "";
+	 Ves -> ["    // ---- edge variables: what the cycle leaves is the next one's before\n",
+		 [["    next  next(", prev(N), ") == ", varp_name(N), ";\n"]
+		  || N <- Ves]]
      end,
      case frozen(C) of
 	 [] -> "";
@@ -1903,8 +2659,12 @@ timer_chain({T, P, _On}, C) ->
     Run = tname("run", T),
     El = tname("el", T),
     Start = ["(next(", Run, ") == 1) and (next(", El, ") == 0)"],
+    %% Stopped, elapsed is the period: the one it will have, when it can change.
     Stop = ["(next(", Run, ") == 0) and (next(", El, ") == ",
-	    integer_to_list(P), ")"],
+	    case dyn_period(T, C) of
+		true -> ["next(", tname("per", T), ")"];
+		false -> integer_to_list(P)
+	    end, ")"],
     Either = fun(Cond, A, B) ->
 		     ["((", Cond, ") implies (", A, ")) and ((not (", Cond,
 		      ")) implies (", B, "))"]
@@ -1926,8 +2686,34 @@ timer_chain({T, P, _On}, C) ->
      [["    //   ", src_of(R, C), "\n"] || R <- Rules],
      priority(T, lists:reverse(Guards), lists:reverse(Exprs),
 	      [{none, Keep}], none),
+     period_chain(T, P, C),
      "\n"].
 
+%% A written period, as any variable: the last rule that fires wins, and a
+%% cycle no rule writes it keeps it.
+period_chain(T, P, C) ->
+    case dyn_period(T, C) of
+	false -> "";
+	true ->
+	    Per = tname("per", T),
+	    Sig = #{width => bits(per_max(T, P, C)), signed => false},
+	    Rules = [R || R = #{target := {part, T1, "period"}} <- maps:get(rules, C),
+			  T1 =:= T],
+	    Guards = [full_guard(R, C) || R <- Rules],
+	    Exprs = [["next(", Per, ") == ", stored(maps:get(expr, R), Sig, C)]
+		     || R <- Rules],
+	    ["    // ---- ", T, ".period\n",
+	     [["    //   ", src_of(R, C), "\n"] || R <- Rules],
+	     priority(Per, lists:reverse(Guards), lists:reverse(Exprs),
+		      [{none, ["next(", Per, ") == ", Per]}], none)]
+    end.
+
+stored(E, #{float := true}, C) ->
+    {ok, R} = frng(E, C),
+    case fits32(R) of
+	true -> vexpr(E, C, num);
+	false -> ["wrap(", vexpr(E, C, num), ", 32/fixpoint)"]
+    end;
 stored(E, Sig, C) ->
     {ok, R} = rng(E, C),
     wrap(vexpr(E, C, num), R, Sig).
@@ -2039,8 +2825,19 @@ vbool({card, Q, N, Es}, C) ->
 vbool({'!', _, M}, C) -> ["not ", paren(vexpr(M, C, bool))];
 vbool({Op, _, L, R}, C) when ?IS_LOGIC(Op) ->
     [paren(vexpr(L, C, bool)), op(Op), paren(vexpr(R, C, bool))];
+vbool({Op, _, L = {call, _, {'WORD', _, "progress"}, _}, R}, C) when ?IS_CMP(Op) ->
+    {ok, {T, P, N, D}} = progress_cmp(L, R, C),
+    [paren([integer_to_list(D), " * ", tmac("elapsed", T, C)]), op(Op),
+     paren([integer_to_list(N), " * ", per_text(T, P, C)])];
+vbool({Op, _, L, R = {call, _, {'WORD', _, "progress"}, _}}, C) when ?IS_CMP(Op) ->
+    {ok, {T, P, N, D}} = progress_cmp(R, L, C),
+    [paren([integer_to_list(N), " * ", per_text(T, P, C)]), op(Op),
+     paren([integer_to_list(D), " * ", tmac("elapsed", T, C)])];
 vbool({Op, _, L, R}, C) when ?IS_CMP(Op) ->
-    [paren(vexpr(L, C, num)), op(Op), paren(vexpr(R, C, num))];
+    case is_flt(L, C) orelse is_flt(R, C) of
+	true -> [paren(fop(L, C)), op(Op), paren(fop(R, C))];
+	false -> [paren(vexpr(L, C, num)), op(Op), paren(vexpr(R, C, num))]
+    end;
 vbool({field, _, {'WORD', _, N}}, C) ->          % a boolean local, a timer
     case {timer(N, C), maps:get(cycle, C, false)} of
 	{{ok, _}, _} -> tmac("on", N, C);
@@ -2064,19 +2861,61 @@ vbool({call, _, {'WORD', _, F}, [{field, _, {'WORD', _, N}}]}, C = #{cycle := tr
 		 false -> "u_q_" ++ X
 	     end,
     ["(", Before, " == ", Was, " and ", X, " == ", Is, ")"];
-%% An edge is between what the rules read, last cycle's value, and this
-%% cycle's sample: see edges/3. Only a rule has the two; check_props/1 keeps
-%% an edge out of a property.
+%% On a pin an edge is between what the rules read, last cycle's value, and
+%% this cycle's sample: see edges/3. On a variable, between last cycle's
+%% value and this one's: see vedges/3. Only a rule has the two;
+%% check_props/1 keeps an edge out of a property.
 vbool({call, _, {'WORD', _, F}, [{field, _, {'WORD', _, N}}]}, C) ->
-    {Was, Is} = case F of "rising" -> {"0", "1"}; "falling" -> {"1", "0"} end,
     X = varp_name(N),
-    New = case lists:member(N, maps:get(edges, C, [])) of
-	      true  -> sample(N);                   % a pin: its sample
-	      false -> ["next(", X, ")"]            % written: its next value
-	  end,
-    ["(", X, " == ", Was, " and ", New, " == ", Is, ")"].
+    case lists:member(N, maps:get(vedges, C, [])) of
+	true ->
+	    {Was, Is} = case F of "rising" -> {" == ", " != "};
+				  "falling" -> {" != ", " == "} end,
+	    ["(", prev(N), Was, "0 and ", X, Is, "0)"];
+	false ->
+	    {Was, Is} = case F of "rising" -> {"0", "1"}; "falling" -> {"1", "0"} end,
+	    ["(", X, " == ", Was, " and ", sample(N), " == ", Is, ")"]
+    end.
 
 vnum({'INT', _, S}, _C) -> S;
+vnum({'FLT', _, S}, _C) ->
+    {ok, Q} = flit({'FLT', 0, S}),
+    fdec(Q);
+%% Q16.16 division as fix_div: by zero it is 0.
+vnum({'/', _, L, R}, C) ->
+    D = paren(fop(R, C)),
+    ["((", D, " == 0) ? 0.0 : wrap(", paren(fop(L, C)), " / ", D,
+     ", 32/fixpoint))"];
+vnum({'*', _, L, R}, C) ->
+    case is_flt(L, C) orelse is_flt(R, C) of
+	true -> [paren(fop(L, C)), " * ", paren(fop(R, C))];
+	false -> [paren(vexpr(L, C, num)), " * ", paren(vexpr(R, C, num))]
+    end;
+vnum({call, _, {'WORD', _, "trunc"}, [E]}, C) ->
+    case is_flt(E, C) of
+	true -> ["trunc", paren(fop(E, C))];
+	false -> vnum(E, C)
+    end;
+vnum({call, _, {'WORD', _, "sign"}, [E]}, C) ->
+    X = paren(case is_flt(E, C) of
+		  true -> fop(E, C);
+		  false -> vexpr(E, C, num)
+	      end),
+    ["((", X, " > 0) ? 1 : ((", X, " < 0) ? -1 : 0))"];
+vnum({call, _, {'WORD', _, F}, As}, C) when F =:= "min"; F =:= "max";
+					    F =:= "abs"; F =:= "clip" ->
+    case is_flt({call, 0, {'WORD', 0, F}, As}, C) of
+	true -> nfun_text(F, [fop(A, C) || A <- As]);
+	false -> nfun_text(F, [vexpr(A, C, num) || A <- As])
+    end;
+%% fix_round: to the nearest, halves away from zero
+vnum({call, _, {'WORD', _, "round"}, [E]}, C) ->
+    case is_flt(E, C) of
+	true ->
+	    X = paren(fop(E, C)),
+	    ["((", X, " < 0) ? 0 - floor(0.5 - ", X, ") : floor(", X, " + 0.5))"];
+	false -> vnum(E, C)
+    end;
 vnum({field, _, {'WORD', _, "State"}}, C) -> cyc("St", C);   % s1.State: s1_State
 vnum({field, _, {'WORD', _, N}}, C) ->
     case {is_map_key(N, maps:get(locals, C)), maps:get(cycle, C, false)} of
@@ -2115,7 +2954,7 @@ vnum({field, _, {part, _, {'WORD', _, B}, {'WORD', _, "rx"}}}, C) ->
     ["(", cyc("St", C), " == INIT ? 0 : ", varp_name(B ++ "_rx"), ")"];
 vnum({field, _, {part, _, {'WORD', _, T}, {'WORD', _, "period"}}}, C) ->
     {ok, {P, _}} = timer(T, C),
-    integer_to_list(P);
+    per_text(T, P, C);
 vnum({call, _, {'WORD', _, "elapsed"}, [{field, _, {'WORD', _, T}}]}, C) ->
     tmac("elapsed", T, C);
 vnum({'-', _, M}, C) -> ["-", paren(vexpr(M, C, num))];
@@ -2159,25 +2998,17 @@ vbits(Op, L, R, C) ->
 u32(T, {Lo, _}) when Lo >= 0 -> T;
 u32(T, _) -> ["((", T, ") < 0 ? (", T, ") + 4294967296 : (", T, "))"].
 
-%% Fold a value into a stored width: at most one wrap each way (wrappable/2
-%% has said so), so two comparisons cover it.
-wrap(T, {Lo, Hi} = R, Sig = #{width := W}) ->
-    {TLo, THi} = sig_range(Sig),
+%% Fold a value into a stored width: varp's wrap(E, T), the low bits read as
+%% the target's type, when the interval says it may not fit.
+wrap(T, R, Sig) ->
     case fits(R, Sig) of
 	true -> T;
-	false ->
-	    M = integer_to_list(1 bsl W),
-	    Inner = case Lo < TLo of
-			true  -> ["((", T, ") < ", integer_to_list(TLo),
-				  " ? (", T, ") + ", M, " : (", T, "))"];
-			false -> T
-		    end,
-	    case Hi > THi of
-		true  -> ["((", T, ") > ", integer_to_list(THi),
-			  " ? (", T, ") - ", M, " : ", Inner, ")"];
-		false -> Inner
-	    end
+	false -> ["wrap(", T, ", ", wrap_type(Sig), ")"]
     end.
+
+wrap_type(#{float := true}) -> "32/fixpoint";
+wrap_type(#{width := W, signed := true}) -> [integer_to_list(W), "/signed"];
+wrap_type(#{width := W}) -> [integer_to_list(W), "/unsigned"].
 
 op('&&') -> " and ";
 op('||') -> " or ";
@@ -2185,6 +3016,7 @@ op(Op)   -> [" ", atom_to_list(Op), " "].
 
 %%% The source line, as a comment above each chain, so the model can be read
 %%% against the program without holding both files open.
+src_of(#{target := {part, N, P}} = R, C) -> src_of(R#{target := N ++ "." ++ P}, C);
 src_of(#{target := T, expr := E, guard := G, line := Ln, file := F}, C) ->
     [loc(Ln, F), ": ", T, " = ",
      vexpr(E, C, num),
