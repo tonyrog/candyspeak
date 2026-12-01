@@ -161,7 +161,14 @@ eval({field, _, {index, _, {'WORD', _, A}, Ix}}, Vals, E) ->
 		error ->
 		    case maps:find(A, maps:get(arrays, E, #{})) of
 			{ok, Sz} when K < Sz -> name(elem(A, K), Vals, E);
-			_ -> unknown                 % a buffer's byte, NOT YET
+			_ ->
+			    %% a buffer's byte, when the values carry it as
+			    %% B[K] (a trace from the solver does)
+			    case maps:find(A ++ "[" ++ integer_to_list(K) ++ "]",
+					   Vals) of
+				{ok, X} when is_integer(X) -> X;
+				_ -> unknown
+			    end
 		    end
 	    end;
 	_ -> unknown

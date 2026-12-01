@@ -216,7 +216,7 @@ names(C) ->
 %%% zero, by zero 0 (fix_div) -- and a literal is the very Q16.16 the
 %%% runtime gets (IEEE bits correctly rounded, then to the nearest, halves
 %%% away from zero). An integer meeting a float is shifted up (CVTIF), and
-%%% only one that fits in 16 bits is translated: CVTIF wraps beyond.
+%%% one that does not fit in 16 bits wraps as CVTIF does, see fx/2.
 %%%
 %%% frng/2 is the raw interval. `+' and `-' are modular, so their result may
 %%% leave int32 and is folded only at the store. What is not modular -- `*',
@@ -227,6 +227,7 @@ names(C) ->
 -define(I32_HI, 2147483647).
 
 is_flt({'FLT', _, _}, _C) -> true;
+is_flt({cval, _, F}, _C) -> F;
 is_flt({field, _, {'WORD', _, N}}, C) ->
     case maps:find(N, maps:get(sigs, C)) of
 	{ok, #{float := true}} -> true;
@@ -272,6 +273,20 @@ nfun_arity(_) -> none.
 
 fits32({Lo, Hi}) -> Lo >= ?I32_LO andalso Hi =< ?I32_HI.
 
+%% An operand of a Q16.16 operation: an integer is CVTIF'd, its value shifted
+%% up sixteen bits in an int32. One that does not fit in 16 bits wraps there,
+%% as varp's wrap(I, 32/fixpoint) does: it shifts first and keeps 32 bits.
+fx(E, C) ->
+    T = vexpr(E, C, num),
+    case is_flt(E, C) of
+	true -> T;
+	false ->
+	    case rng(E, C) of
+		{ok, {Lo, Hi}} when Lo >= -32768, Hi =< 32767 -> T;
+		_ -> ["wrap(", T, ", 32/fixpoint)"]
+	    end
+    end.
+
 %% An operand as the runtime reads it: wrapped into Q16.16 when it may not
 %% fit, and the interval that is left.
 fclamp(R) ->
@@ -281,7 +296,7 @@ fclamp(R) ->
     end.
 
 fop(E, C) ->
-    T = vexpr(E, C, num),
+    T = fx(E, C),
     case frng(E, C) of
 	{ok, R} ->
 	    case fits32(R) of
@@ -299,11 +314,13 @@ frng(E, C) ->
 	    case rng(E, C) of
 		{ok, {Lo, Hi}} when Lo >= -32768, Hi =< 32767 ->
 		    {ok, {Lo * 65536, Hi * 65536}};
-		_ -> error
+		{ok, _} -> {ok, {?I32_LO, ?I32_HI}};      % CVTIF wraps, see fx/2
+		error -> error
 	    end;
 	true -> frng0(E, C)
     end.
 
+frng0({cval, Q, true}, _C) -> {ok, {Q, Q}};
 frng0(E = {'FLT', _, _}, _C) ->
     case flit(E) of
 	{ok, Q} -> {ok, {Q, Q}};
@@ -312,6 +329,9 @@ frng0(E = {'FLT', _, _}, _C) ->
 frng0({field, _, {'WORD', _, N}}, C) ->
     case maps:find(N, maps:get(fconsts, C, #{})) of
 	{ok, Q} -> {ok, {Q, Q}};
+	error when is_map_key(N, map_get(cvals, C)), is_map_key(N, map_get(sigs, C)) ->
+	    Vs = cvals_of(N, C),
+	    {ok, {hd(Vs), lists:last(Vs)}};
 	error ->
 	    case maps:find(N, maps:get(locals, C)) of
 		{ok, L} -> flocal_rng(N, L, C);
@@ -942,15 +962,36 @@ prove(M, Prop, K, Timeout, VarpSh) ->
     prove(M, Prop, K, Timeout, VarpSh, fun(_) -> ok end).
 
 %% Tell: as bmc/4.
+%%
+%% A reach goal is searched for first, plain bmc from the initial state in
+%% varp's incremental database, and only when no trace exists up to K is
+%% k-induction asked to prove the goal unreachable. Induction at every k
+%% also searches a step case from an arbitrary state, which for a reach
+%% goal is satisfiable until the goal is found and is the expensive search
+%% (the pilot model's trace at k=16 takes minutes plain, and the step case
+%% of k=5 alone did not end within varp's timeout). An invariant goes to
+%% induction directly: its base cases are the search for a violation.
 prove(M = #{text := Text}, Prop, K, Timeout, VarpSh, Tell) ->
-    T = " --timeout " ++ integer_to_list(Timeout) ++ " bmc ",
+    T = " --timeout " ++ integer_to_list(Timeout) ++ 
+	" --use-phase=true --phase=auto" ++ " bmc ",
+    KMax = " --k-max " ++ integer_to_list(K),
     case runs(Text, T, VarpSh, Tell) of
 	true ->
-	    named(bmc(Text, T ++ "--induction " ++ Prop ++ " --k-max " ++
-			  integer_to_list(K), VarpSh, Tell), M);
+	    case is_reach(Prop) andalso
+		bmc(Text, T ++ Prop ++ KMax, VarpSh, Tell) of
+		false ->
+		    named(bmc(Text, T ++ "--induction " ++ Prop ++ KMax, VarpSh, Tell), M);
+		{none, _} ->
+		    named(bmc(Text, T ++ "--induction " ++ Prop ++ KMax, VarpSh, Tell), M);
+		Found ->
+		    named(Found, M)
+	    end;
 	false -> {no_transitions, blame(Text, T, VarpSh, Tell)};
 	Error -> Error
     end.
+
+is_reach(Prop) ->
+    string:find(Prop, "_reach") =/= nomatch.
 
 runs(Text, T, VarpSh, Tell) ->
     case bmc(Text, T ++ "--runs --k-min 2 --k-max 2 --trace false", VarpSh, Tell) of
@@ -1079,7 +1120,7 @@ collect(Ast, Top) ->
 
 %% Top is the file being translated: its own lines are plain numbers.
 collect(Ast, Top, Opts) ->
-    C = #{sigs => #{}, order => [], states => [], rules => [], blocks => [],
+    C = #{sigs => #{}, order => [], fields => #{}, states => [], rules => [], blocks => [],
 	  consts => #{}, locals => #{}, lorder => [], bufs => #{}, props => [],
 	  timers => [], top => Top, file => Top, scope => "", insts => [],
 	  faults => [], fault_max => proplists:get_value(fault_max, Opts),
@@ -1181,7 +1222,33 @@ item({timer, _Ln, {'WORD', _, Name}, Period, Start}, C) ->
     On = case const_of(Start) of {ok, V} -> V =/= 0; none -> false end,
     C#{timers := maps:get(timers, C) ++ [{Name, Period, On}]};
 
-%% Anything else declared -- fields, arrays, modules -- is not modelled. Rules
+%% A #field over an input buffer is its bits of the buffer's bytes, in the
+%% order csp_bits.h reads them (see field_text/2). One over another buffer is
+%% not modelled.
+item({field, _Ln, {'WORD', _, Name}, Res, Opts, {'WORD', _, B}, Range}, C) ->
+    case maps:is_key(B, maps:get(bufs, C)) of
+	true ->
+	    {Pos, N} = case Range of
+			   {'INT', _, P} -> {list_to_integer(P),
+					     case Res of
+						 {'INT', _, W} -> list_to_integer(W);
+						 _ -> 1
+					     end};
+			   {range, _, {'INT', _, Lo}, {'INT', _, Hi}} ->
+			       {list_to_integer(Lo),
+				list_to_integer(Hi) - list_to_integer(Lo) + 1}
+		       end,
+	    F = #{buf => B, pos => Pos, n => N,
+		  big => lists:member({endian, big}, Opts),
+		  signed => signed_of(field, Res, Opts)},
+	    case N =< 32 andalso (Pos + N) =< 8 * maps:get(B, maps:get(bufs, C)) of
+		true -> C#{fields => maps:put(Name, F, maps:get(fields, C, #{}))};
+		false -> C
+	    end;
+	false -> C
+    end;
+
+%% Anything else declared -- arrays, modules -- is not modelled. Rules
 %% that mention them are caught by unmodellable/1 below.
 item({rule, Ln, Assigns, Guard}, C) ->
     lists:foldl(fun(A, Ci) -> assign(A, Ln, Guard, Ci) end, C, Assigns);
@@ -1377,7 +1444,8 @@ add_sig(Name, Kind, Res, Opts, Expr, C) when Kind =/= digital ->
 					     {ok, V} -> V * 65536;
 					     none -> 0
 					 end
-			    end},
+			    end,
+		    cinit => flit(Expr) =/= error orelse const_of(Expr) =/= none},
 	    C#{sigs  := maps:put(Name, Sig, maps:get(sigs, C)),
 	       order := maps:get(order, C) ++ [Name]};
 	_ -> add_sig1(Name, Kind, Res, Opts, Expr, C)
@@ -1394,7 +1462,8 @@ add_sig1(Name, Kind, Res, Opts, Expr, C) ->
 			  pullup -> 1;
 			  _      -> 0
 		      end,
-	    init   => case const_of(Expr) of {ok, V} -> V; none -> 0 end},
+	    init   => case const_of(Expr) of {ok, V} -> V; none -> 0 end,
+	    cinit  => const_of(Expr) =/= none},
     C#{sigs  := maps:put(Name, Sig, maps:get(sigs, C)),
        order := maps:get(order, C) ++ [Name]}.
 
@@ -1516,11 +1585,133 @@ finish(C000) ->
     Bad = lists:usort([T || #{target := T, expr := E} <- Rules, is_list(T),
 			    maps:is_key(T, Sigs),
 			    not storable(E, maps:get(T, Sigs), C)]),
+    Edges = edges(Rules, Written, Sigs),
+    Vedges = vedges(Rules, Written, Sigs),
+    Cv = maps:merge(members(Written, C),
+		    cvals(Written -- (Bad ++ Edges ++ Vedges), Rules, C)),
     C#{written => Written, free => Bad,
-       edges => edges(Rules, Written, Sigs),
-       vedges => vedges(Rules, Written, Sigs),
+       edges => Edges, vedges => Vedges,
+       cvals => Cv,
+       bound => bound(Rules, Cv, C),
        skipped => [R || R = #{target := T} <- Rules, T =/= "State",
 			not modelled_write(R, Sigs, C)]}.
+
+%%% A variable that only ever holds one or two numbers: its initial value and
+%%% every value a rule stores are constants. An `in' member an instance binds
+%%% to a constant is one -- the declared value, then the bound one. One value
+%%% is read as that number. With two, `X * E' and `X / E' become
+%%% `X == A ? A * E : B * E', a multiplier by a constant in each branch where
+%%% X * E would be a full one. X is still a state, so a trace shows it.
+cvals(Ns, Rules, C) ->
+    Sigs = maps:get(sigs, C),
+    Faulted = [X || {X, _} <- maps:get(fmodes, C, [])],
+    Timers = [T || {T, _, _} <- maps:get(timers, C)],
+    maps:from_list(
+      [{N, Vs} || N <- Ns, maps:is_key(N, Sigs),
+		  not lists:member(N, Faulted), not lists:member(N, Timers),
+		  Sig <- [maps:get(N, Sigs)],
+		  Vs0 <- [[cval(E, Sig, C) || #{target := T, expr := E} <- Rules,
+					       T =:= N]],
+		  not lists:member(none, Vs0),
+		  Vs <- [lists:usort([maps:get(init, Sig) | Vs0])],
+		  length(Vs) =< 2]).
+
+%% A member of an instance no rule writes, not the program's own, keeps
+%% the number it is declared with: only the instance line or a rule could
+%% change it. A #variable of the program's own no rule writes is the world's.
+members(Written, C) ->
+    Sigs = maps:get(sigs, C),
+    Faulted = [X || {X, _} <- maps:get(fmodes, C, [])],
+    maps:from_list(
+      [{N, [V]} || N <- maps:get(order, C), not lists:member(N, Written),
+		   not lists:member(N, Faulted),
+		   lists:any(fun(I) -> lists:prefix(I ++ ".", N) end,
+			     maps:get(insts, C)),
+		   #{kind := variable, cinit := true, init := V} <- [maps:get(N, Sigs)]]).
+
+%% The number a rule stores, as the variable holds it (Q16.16 raw for a float).
+cval(E, Sig = #{float := true}, C) ->
+    case frng(E, C) of
+	{ok, {Q, Q}} -> in_range(Q, Sig);
+	_ -> none
+    end;
+cval(E, Sig, C) ->
+    case is_flt(E, C) of
+	true -> none;
+	false ->
+	    case rng(E, C) of
+		{ok, {V, V}} -> in_range(V, Sig);
+		_ -> none
+	    end
+    end.
+
+in_range(V, #{float := true}) when V >= ?I32_LO, V =< ?I32_HI -> V;
+in_range(_, #{float := true}) -> none;
+in_range(V, Sig) ->
+    {Lo, Hi} = sig_range(Sig),
+    case V >= Lo andalso V =< Hi of
+	true -> V;
+	false -> none
+    end.
+
+cvals_of(N, C) ->
+    case maps:find(N, maps:get(bound, C, #{})) of
+	{ok, {I, K}} when map_get(outside, C) =:= I -> [K];
+	_ -> maps:get(N, maps:get(cvals, C, #{}), none)
+    end.
+
+%%% A member the instance line binds -- written by its INIT rule alone, with
+%%% no guard -- holds the bound number whenever the instance is not in INIT:
+%%% it starts in INIT, and every cycle there writes it. So a rule of the
+%%% instance that runs outside INIT reads it as that number, {I, K} here, and
+%%% only one that runs in INIT, or a property, sees the declared one too.
+bound(Rules, Cvals, C) ->
+    Sigs = maps:get(sigs, C),
+    maps:from_list(
+      [{N, {I, K}} || {N, [_, _]} <- maps:to_list(Cvals),
+		      Ws <- [[R || R = #{target := T} <- Rules, T =:= N]],
+		      [I] <- [lists:usort([gate_inst(R) || R <- Ws])],
+		      I =/= none,
+		      [K] <- [lists:usort([cval(E, maps:get(N, Sigs), C)
+					   || #{expr := E} <- Ws])]]).
+
+%% The instance whose INIT alone runs the rule, unguarded; else none.
+gate_inst(#{states := {I, ["INIT"]}, guard := undefined}) -> I;
+gate_inst(_R) -> none.
+
+%% The rule's own reading: outside INIT of its instance, a bound member is
+%% its number (see bound/2).
+rc(#{states := {I, Ss}}, C) ->
+    case lists:member("INIT", Ss) of
+	true -> C;
+	false -> C#{outside => I}
+    end;
+rc(_R, C) -> C.
+
+%% A constant as varp reads it, of the variable's type.
+cval_text(V, true) -> fdec(V);
+cval_text(V, false) when V < 0 -> ["(", integer_to_list(V), ")"];
+cval_text(V, false) -> integer_to_list(V).
+
+%% X * E with X two-valued, as `X == A ? A * E : B * E'. Below the split the
+%% operator is translated as usual C's `split' names the node so it is
+%% not asked again, and its operands may split in turn.
+split(N, [A, B], Mk, C) ->
+    F = is_flt(field(N), C),
+    ["((", cyc(N, C), " == ", cval_text(A, F), ") ? ",
+     paren(vnum(Mk({cval, A, F}), C)), " : ",
+     paren(vnum(Mk({cval, B, F}), C)), ")"].
+
+%% The operator itself, once the split is decided.
+vnum1(E, C) -> vnum(E, C#{split => E}).
+
+%% The operand of * or / that holds two numbers, if any.
+two_valued({field, _, {'WORD', _, N}}, C) ->
+    case cvals_of(N, C) of
+	[_, _] = Vs -> {ok, N, Vs};
+	_ -> no
+    end;
+two_valued(_, _C) -> no.
 
 modelled_write(#{target := T, expr := E}, _Sigs, C) when is_list(T),
 							 T =/= "State" ->
@@ -1765,6 +1956,7 @@ rng(E, C) ->
 
 
 rng0({abstracted, _N, _G}, _C) -> {ok, {0, 1}};
+rng0({cval, V, false}, _C) -> {ok, {V, V}};
 rng0({card, _Q, _N, Es}, C) ->
     case lists:all(fun(E) -> rng(E, C) =/= error end, Es) of
 	true  -> {ok, {0, 1}};
@@ -1780,9 +1972,15 @@ rng0({field, _, {'WORD', _, N}}, C) ->
     Consts = maps:get(consts, C),
     Locals = maps:get(locals, C),
     if
-	is_map_key(N, Sigs)   -> {ok, sig_range(maps:get(N, Sigs))};
+	is_map_key(N, Sigs)   ->
+	    case cvals_of(N, C) of
+		none -> {ok, sig_range(maps:get(N, Sigs))};
+		Vs -> {ok, {hd(Vs), lists:last(Vs)}}
+	    end;
 	is_map_key(N, Consts) -> V = maps:get(N, Consts), {ok, {V, V}};
 	is_map_key(N, Locals) -> local_rng(N, C);
+	is_map_key(N, map_get(fields, C)) ->
+	    {ok, field_range(maps:get(N, map_get(fields, C)))};
 	true ->
 	    case lists:member(N, maps:get(states, C)) orelse
 		is_builtin_state(N) orelse N =:= "State" of
@@ -2462,7 +2660,9 @@ inputs(C) ->
     Free = maps:get(free, C),
     Frozen = frozen(C),
     [N || N <- maps:get(order, C), not lists:member(N, Frozen),
-	  (not lists:member(N, Written)) orelse lists:member(N, Free)].
+	  (not lists:member(N, Written) andalso
+	   not is_map_key(N, maps:get(cvals, C, #{})))
+	      orelse lists:member(N, Free)].
 
 group(_Kw, [], _Sigs) -> "";
 group(Kw, Names, Sigs) ->
@@ -2615,8 +2815,8 @@ inst_state_chain(I, C) ->
     V = inst_st(I),
     Rules = [R || R = #{target := T, expr := E} <- maps:get(rules, C),
 		  T =:= I ++ ".State", translatable(E, C)],
-    Guards = [full_guard(R, C) || R <- Rules],
-    Exprs  = [["next(", V, ") == ", state_value(R, C)] || R <- Rules],
+    Guards = [full_guard(R, rc(R, C)) || R <- Rules],
+    Exprs  = [["next(", V, ") == ", state_value(R, rc(R, C))] || R <- Rules],
     ["    // ---- ", I, ".State ",
      lists:duplicate(max(1, 44 - length(I)), $-), "\n",
      "    next  (", V, " == FAILSAFE) implies (next(", V, ") == FAILSAFE);\n",
@@ -2637,11 +2837,11 @@ state_value(#{expr := E}, C) ->
 %%% final branch holds the value, which is what makes the chain total.
 chain(V, C, Sigs) ->
     Rules = [R || R = #{target := T} <- maps:get(rules, C), T =:= V],
-    Guards = [full_guard(R, C) || R <- Rules],
+    Guards = [full_guard(R, rc(R, C)) || R <- Rules],
     Sig = maps:get(V, Sigs),
     W = maps:get(width, Sig),
-    Exprs = [["next(", varp_name(V), ") == ", stored(maps:get(expr, R), Sig, C)]
-	     || R <- Rules],
+    Exprs = [["next(", varp_name(V), ") == ",
+	      stored(maps:get(expr, R), Sig, rc(R, C))] || R <- Rules],
     ["    // ---- ", V, ":", integer_to_list(W), " ",
      lists:duplicate(max(1, 46 - length(V)), $-), "\n",
      [["    //   ", src_of(R, C), "\n"] || R <- Rules],
@@ -2711,8 +2911,8 @@ period_chain(T, P, C) ->
 stored(E, #{float := true}, C) ->
     {ok, R} = frng(E, C),
     case fits32(R) of
-	true -> vexpr(E, C, num);
-	false -> ["wrap(", vexpr(E, C, num), ", 32/fixpoint)"]
+	true -> fx(E, C);
+	false -> ["wrap(", fx(E, C), ", 32/fixpoint)"]
     end;
 stored(E, Sig, C) ->
     {ok, R} = rng(E, C),
@@ -2882,6 +3082,17 @@ vnum({'FLT', _, S}, _C) ->
     {ok, Q} = flit({'FLT', 0, S}),
     fdec(Q);
 %% Q16.16 division as fix_div: by zero it is 0.
+vnum({cval, V, F}, _C) -> cval_text(V, F);
+vnum(E = {Op, Ln, L, R}, C) when (Op =:= '*' orelse Op =:= '/'),
+				 (element(1, L) =:= field orelse
+				  element(1, R) =:= field),
+				 not (is_map_key(split, C) andalso
+				      map_get(split, C) =:= E) ->
+    case {two_valued(L, C), two_valued(R, C)} of
+	{no, no} -> vnum1(E, C);
+	{{ok, N, Vs}, _} -> split(N, Vs, fun(K) -> {Op, Ln, K, R} end, C);
+	{no, {ok, N, Vs}} -> split(N, Vs, fun(K) -> {Op, Ln, L, K} end, C)
+    end;
 vnum({'/', _, L, R}, C) ->
     D = paren(fop(R, C)),
     ["((", D, " == 0) ? 0.0 : wrap(", paren(fop(L, C)), " / ", D,
@@ -2924,10 +3135,15 @@ vnum({field, _, {'WORD', _, N}}, C) ->
 	    L = maps:get(N, maps:get(locals, C)),
 	    paren(stored(maps:get(expr, L), L, C));
 	{false, _} ->
-	    case is_builtin_state(N) orelse
-		lists:keymember(N, 1, number_states(C)) of
-		true  -> state_text(N, C);
-		false -> cyc(N, C)            % a signal or a define
+	    case {is_builtin_state(N) orelse
+		  lists:keymember(N, 1, number_states(C)), cvals_of(N, C)} of
+		{true, _} -> state_text(N, C);
+		{false, [V]} -> cval_text(V, is_flt(field(N), C));  % see cvals/3
+		{false, _} ->
+		    case maps:find(N, maps:get(fields, C)) of
+			{ok, F} -> field_text(F);
+			error -> cyc(N, C)    % a signal or a define
+		    end
 	    end
     end;
 vnum({call, _, {'WORD', _, "after"}, [E]}, C) ->
@@ -2975,10 +3191,40 @@ vnum({Op, _, L, R}, C) when Op =:= '<<'; Op =:= '>>' ->  % see rng/2
 			  T, "))"]
 	    end
     end;
-vnum({Op, _, L, R}, C) ->
-    [paren(vexpr(L, C, num)), op(Op), paren(vexpr(R, C, num))].
+vnum(E = {Op, _, L, R}, C) ->
+    case is_flt(E, C) of
+	true -> [paren(fx(L, C)), op(Op), paren(fx(R, C))];
+	false -> [paren(vexpr(L, C, num)), op(Op), paren(vexpr(R, C, num))]
+    end.
 
 byte_name(B, K) -> varp_name(B ++ "_b" ++ integer_to_list(K)).
+
+%% A #field, bit by bit as csp_bits_get reads it: little, value bit k is
+%% stream bit pos+k; big, value bit n-1-k is stream bit pos+k, and the bits of
+%% a byte count from its top. Stream bit b is in byte b div 8. Signed reads
+%% the n bits as two's complement. Masks and shifts by constants are wiring
+%% in varp.
+field_text(#{buf := B, pos := Pos, n := N, big := Big, signed := Sg}) ->
+    Bit = fun(J) ->
+		  Sb = case Big of
+			   true -> Pos + (N - 1 - J);
+			   false -> Pos + J
+		       end,
+		  In = case Big of
+			   true -> 7 - (Sb band 7);
+			   false -> Sb band 7
+		       end,
+		  ["(((", byte_name(B, Sb bsr 3), " >> ", integer_to_list(In),
+		   ") & 1) << ", integer_to_list(J), ")"]
+	  end,
+    U = ["(", lists:join(" | ", [Bit(J) || J <- lists:seq(0, N - 1)]), ")"],
+    case Sg of
+	true -> ["wrap(", U, ", ", integer_to_list(N), "/signed)"];
+	false -> U
+    end.
+
+field_range(#{n := N, signed := true}) -> {-(1 bsl (N - 1)), (1 bsl (N - 1)) - 1};
+field_range(#{n := N}) -> {0, (1 bsl N) - 1}.
 
 %% varp's bitwise operators are right on non-negative VALUES only (-1 & 0xFFFF
 %% is -1 there), so an operand that can be negative is first made its 32 bit
