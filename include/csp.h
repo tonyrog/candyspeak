@@ -2003,7 +2003,7 @@ typedef struct {
     unsigned seed_all:1;         // 1 during the first cycle: OP_CHG reads true so
                                  // every <- binding fires once and seeds a value
     unsigned sweep:1;            // full sequential sweep (OP_NEW/LEAVE enter/leave)
-    unsigned anye:1;             // eset has a bit set
+    unsigned anye:1;             // eset or cset has a bit set
     // Pending one-shot OP_SETO: the executing object number PLUS ONE, so 0 means
     // nothing is pending. The next instruction runs with cur/cbase pointed at the
     // named object, and eval_op's tail puts this back.
@@ -2441,6 +2441,11 @@ typedef struct _csp_rt_t
     // rising()/falling() on a #variable read. Its old and its new value meet
     // only in the commit, so that is where the edge is taken.
     set_group_t* eset;
+    // Leaves whose VALUE changed at the last commit (view_cap bits): what
+    // changed() on a #variable reads. Taken there for the same reason, and so
+    // the rule order does not matter: a rule reading changed(V) before the
+    // one writing V sees it in the next cycle, with V already new.
+    set_group_t* cset;
     // allow device output latch=0 or disallow latch=1
     uint8_t latch;
     // Firmware upgrade mode: while this is set, csp_process_line hands every

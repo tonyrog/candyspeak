@@ -917,13 +917,25 @@ static value_t fn_progress(csp_rt_t* st,uint16_t type,
 }
 
 // FIXME: compile  changed(X) -> OP_CHG
+//
+// A #variable: its value changed at the last commit (cset), so the new value
+// is what the rules read, and the order of the rules does not matter. Taken
+// from the dirty set instead, a rule before the writer never saw the change.
+// Anything else -- a pin, a frame's field, a #local -- is the dirty set: the
+// input sweep marks a pin or a field before the rules, on its way in, as
+// rising() has it, and a #local is written and read in the same cycle.
 static value_t fn_changed(csp_rt_t* st,uint16_t type,
 			  value_t* args, uint8_t nargs)
 {
     value_t ret;
     index_t ty = args[0].u;
     int i = st_index(st, ty);
-    ret.i = BOOL(bitset_tst(st->dset, i));
+    csp_view_t* v = csp_view(st, ty);
+    if ((csp_view_get_kind(v) == VIEW_OWN) &&
+	!(csp_view_get_flags(v) & VIEW_F_LOCAL))
+	ret.i = BOOL(bitset_tst(st->cset, i));
+    else
+	ret.i = BOOL(bitset_tst(st->dset, i));
     return ret;
 }
 
@@ -1978,8 +1990,10 @@ static int nonzero(const uint8_t* p, uint16_t n)
 
 static void eset_clear(csp_rt_t* st)
 {
-    if (st->es.anye)
+    if (st->es.anye) {
 	memset(st->eset, 0, BITSET_GROUPS(st->view_cap) * sizeof(set_group_t));
+	memset(st->cset, 0, BITSET_GROUPS(st->view_cap) * sizeof(set_group_t));
+    }
     st->es.anye = 0;
 }
 
@@ -2008,11 +2022,18 @@ NOINLINE static void heap_dset_copy(csp_rt_t* st, dio_t to, dio_t from)
 		}
 		// The edge: a variable's truth before and after. It owns its
 		// bytes, so any of them non-zero is true.
-		if ((to == DIN) && (csp_view_get_kind(v) == VIEW_OWN) &&
-		    (nonzero(st->heap[DIN] + hp, n) !=
-		     nonzero(st->heap[DOUT] + hp, n))) {
-		    bitset_set(st->eset, i);
-		    st->es.anye = 1;
+		if ((to == DIN) && (csp_view_get_kind(v) == VIEW_OWN)) {
+		    if (nonzero(st->heap[DIN] + hp, n) !=
+			nonzero(st->heap[DOUT] + hp, n)) {
+			bitset_set(st->eset, i);
+			st->es.anye = 1;
+		    }
+		    // ...and its value. Dirty is not changed: a rule may
+		    // write 5 and a later one put the old value back.
+		    if (memcmp(st->heap[DIN] + hp, st->heap[DOUT] + hp, n)) {
+			bitset_set(st->cset, i);
+			st->es.anye = 1;
+		    }
 		}
 		memcpy(st->heap[to] + hp, st->heap[from] + hp, n);
 		// Committing a change into a buffer with a TRANSPORT is what
@@ -4168,6 +4189,7 @@ int csp_mem_init(csp_rt_t* st, size_t size)
     st->view = NULL;
     st->dset = NULL;
     st->eset = NULL;
+    st->cset = NULL;
     st->view_cap = 0;
     st->heap[DIN] = st->heap[DOUT] = NULL;
     st->lheap = NULL;
@@ -6922,6 +6944,8 @@ int csp_rt_start(csp_rt_t* st)
 		     (size_t)BITSET_GROUPS(e.nleaf ? e.nleaf : 1) * sizeof(set_group_t));
 	st->eset  = (set_group_t*)csp_mid_alloc(st,
 		     (size_t)BITSET_GROUPS(e.nleaf ? e.nleaf : 1) * sizeof(set_group_t));
+	st->cset  = (set_group_t*)csp_mid_alloc(st,
+		     (size_t)BITSET_GROUPS(e.nleaf ? e.nleaf : 1) * sizeof(set_group_t));
 	st->buf   = (csp_buf_t*)csp_mid_alloc(st, (size_t)e.nbuf * sizeof(csp_buf_t));
 	st->heap[DIN] = (uint8_t*)csp_mid_alloc(st, 2 * hbytes + lbytes);
 	st->io     = (index_t*)csp_mid_alloc(st, (size_t)e.nio * sizeof(index_t));
@@ -6963,6 +6987,7 @@ int csp_rt_start(csp_rt_t* st)
     st->cur = 0;              // back to the global module
     memset(st->dset, 0, BITSET_GROUPS(st->view_cap) * sizeof(set_group_t));    // no stale dirty leaves survive into the rebuild
     memset(st->eset, 0, BITSET_GROUPS(st->view_cap) * sizeof(set_group_t));
+    memset(st->cset, 0, BITSET_GROUPS(st->view_cap) * sizeof(set_group_t));
     st->es.anye = 0;
     st->nt = 0;
     st->nio = 0;

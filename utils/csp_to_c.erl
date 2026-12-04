@@ -267,6 +267,10 @@ gen(M, In) ->
      side("Main", local, maps:get(main, M), M),
      side("Main", param, maps:get(main, M), M),
      "static Main_t csp_in, csp_out;\n",
+     "// csp_in as the commit before the last left it: a #variable's change\n",
+     "// and edges are against it -- the runtime's cset and eset.\n",
+     "static Main_t csp_was;\n",
+     "#define CSP_WAS(p) ((__typeof__(p))((char*)(p) + ((char*)&csp_was - (char*)&csp_in)))\n",
      "static Main_local_t csp_loc;\n",
      "static Main_param_t csp_par;\n\n",
      [module(Mod, M) || Mod <- Mods],
@@ -768,6 +772,9 @@ path({O, _, N}, _, M) when is_integer(O) ->
     {object, fname(Q, M) ++ "." ++ fname(N, M), N};
 path({_, N}, _, M) -> {global, fname(N, M), N}.
 
+copy(_Ctx, {member, P, _}, was) -> ["CSP_WAS(in)->", P];
+copy(main, {_, P, _}, was) -> ["CSP_WAS(in)->", P];
+copy({module, _}, {_, P, _}, was) -> ["csp_was.", P];
 copy(_Ctx, {member, P, _}, Which) -> [case Which of in -> "in->"; out -> "out->" end, P];
 copy(Ctx, {_, P, _}, Which) -> [gbase(Ctx, Which), P].
 
@@ -797,6 +804,21 @@ read_out(Ref, Ctx, M) ->
         state -> ["(int32_t)", copy(Ctx, Path, out)];
         _ -> throw({unsupported, "change test on " ++ P})
     end.
+
+%% What a change test compares against: a #variable's value at the commit
+%% before the last, so the test reads the same wherever the rule stands and
+%% the value read is the new one; anything else's on its way in (the working
+%% copy), as the runtime's dset.
+read_prev(Ref, Ctx, M) ->
+    {_, _, N} = Path = path(Ref, Ctx, M),
+    case decl(N, M) of
+        {variable, _, _} -> ["(int32_t)", copy(Ctx, Path, was)];
+        _ -> read_out(Ref, Ctx, M)
+    end.
+
+is_variable(Ref, Ctx, M) ->
+    {_, _, N} = path(Ref, Ctx, M),
+    element(1, decl(N, M)) =:= variable.
 
 write(Ref, V, Ctx, M) ->
     {_, _, N} = Path = path(Ref, Ctx, M),
@@ -855,15 +877,22 @@ ref_of(D, M) ->
 
 call(X, "changed", _, C, Ctx, M) ->
     Ref = ref_of(named(0, C), C, M),
-    line([X, " = CSP_LIB_BOOL(", read(Ref, Ctx, M), " != ", read_out(Ref, Ctx, M), ");"]);
-%% fn_rising and fn_falling as the runtime has them, 1 or 0 -- including which
-%% way round, which reads backwards and is worth a look in csp_rt.c.
+    line([X, " = CSP_LIB_BOOL(", read(Ref, Ctx, M), " != ", read_prev(Ref, Ctx, M), ");"]);
+%% fn_rising and fn_falling as the runtime has them, 1 or 0. A #variable's
+%% edge is at the last commit, its value now the new one; a pin's -- which
+%% way round reads backwards and is worth a look in csp_rt.c -- on the way in.
 call(X, "rising", _, C, Ctx, M) ->
     Ref = ref_of(named(0, C), C, M),
-    line([X, " = !", read_out(Ref, Ctx, M), " && ", read(Ref, Ctx, M), ";"]);
+    case is_variable(Ref, Ctx, M) of
+        true -> line([X, " = !", read_prev(Ref, Ctx, M), " && ", read(Ref, Ctx, M), ";"]);
+        false -> line([X, " = !", read_out(Ref, Ctx, M), " && ", read(Ref, Ctx, M), ";"])
+    end;
 call(X, "falling", _, C, Ctx, M) ->
     Ref = ref_of(named(0, C), C, M),
-    line([X, " = ", read_out(Ref, Ctx, M), " && !", read(Ref, Ctx, M), ";"]);
+    case is_variable(Ref, Ctx, M) of
+        true -> line([X, " = ", read_prev(Ref, Ctx, M), " && !", read(Ref, Ctx, M), ";"]);
+        false -> line([X, " = ", read_out(Ref, Ctx, M), " && !", read(Ref, Ctx, M), ";"])
+    end;
 call(_, "elapsed", _, #{obj := _}, _, _) ->
     throw({unsupported, "elapsed() of another object's timer"});
 call(X, "elapsed", _, C, Ctx, M) ->
@@ -903,6 +932,7 @@ driver(M) ->
      [[?IND, "csp_lib_disable(", integer_to_list(N), ");\n"] || N <- maps:get(disabled, M, [])],
      ?IND, "Main_init(&csp_in, &csp_loc, &csp_par);\n",
      ?IND, "csp_out = csp_in;\n",
+     ?IND, "csp_was = csp_in;\n",
      "#if !defined(CSP_LIB_HOST)\n",
      ?IND, "Main_config(&csp_in);\n",
      "#endif\n",
@@ -919,6 +949,7 @@ driver(M) ->
      "#endif\n",
      ?IND, "Main_run(&csp_in, &csp_out, &csp_loc, &csp_par);\n",
      ?IND, "changed = memcmp(&csp_in, &csp_out, sizeof(csp_in)) != 0;\n",
+     ?IND, "csp_was = csp_in;\n",
      ?IND, "csp_in = csp_out;\n",
      "#if !defined(CSP_LIB_HOST)\n",
      ?IND, "Main_output(&csp_in);\n",

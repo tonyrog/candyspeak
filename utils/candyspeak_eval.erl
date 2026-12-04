@@ -247,15 +247,26 @@ num("clip", [X, _, Hi]) when X > Hi -> Hi;
 num("clip", [X, _, _])     -> X;
 num(_, _)                  -> unknown.
 
-%% Within a cycle (Vals carries it as '$'): changed() reads what was written
-%% so far. An edge on a #digital is DIN against DOUT, the sample on its way
-%% in; on a #variable its truth at the last commit, DIN against the DIN of
-%% the cycle before (In's `prev'), and unknown without it.
-edge("changed", N, _Vals, #{dirty := D}, _E) ->
-    case maps:get(N, D, false) of
-	true    -> 1;
-	unsure   -> unknown;
-	false   -> 0
+%% Within a cycle (Vals carries it as '$'). changed() on a #variable is its
+%% value at the last commit, DIN against the DIN of the cycle before (In's
+%% `prev'), as the runtime's cset has it; on a pin or a #local what was
+%% written so far. An edge on a #digital is DIN against DOUT, the sample on
+%% its way in; on a #variable its truth at the last commit, DIN against the
+%% DIN of the cycle before, and unknown without it.
+edge("changed", N, Vals, C = #{dirty := D}, E) ->
+    case maps:is_key(N, maps:get(pins, E)) orelse
+	maps:is_key(N, maps:get(locals, E)) of
+	true ->
+	    case maps:get(N, D, false) of
+		true    -> 1;
+		unsure  -> unknown;
+		false   -> 0
+	    end;
+	false ->
+	    case {name(N, Vals, E), maps:get(N, maps:get(prev, C), unknown)} of
+		{I, O} when is_number(I), is_number(O) -> b(I /= O);
+		_ -> unknown
+	    end
     end;
 edge(F, N, Vals, C = #{out := Out}, E) ->
     Other = case maps:is_key(N, maps:get(pins, E)) of

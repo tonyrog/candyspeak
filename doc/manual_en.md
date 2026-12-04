@@ -1270,9 +1270,9 @@ To react only when a *signal* changes rather than on every frame, guard on
 println("speed changed") ? changed(Speed)
 ```
 
-> **One-cycle rule.** `.rx`, `changed()` and `<-` all fire in the cycle where
-> the new value is still in the shadow copy, and rules read the *committed*
-> side. Guarding a print on them directly therefore shows the **previous**
+> **One-cycle rule.** `.rx`, `changed()` on a frame's field and `<-` all fire
+> in the cycle where the new value is still in the shadow copy, and rules read
+> the *committed* side. Guarding a print on them directly therefore shows the **previous**
 > value. Route the trigger through a variable to line them up — see
 > *Execution Model*:
 >
@@ -1933,26 +1933,33 @@ A single cycle works like this.
   design, not a limitation: reactive mode runs what you told it to watch.
 
 **The one-cycle rule.** Reads see the previous commit; writes land at the next
-one. Everything that *triggers on change* — `changed(x)`, `<-`, a frame's `.rx`
-— fires in the cycle where the new value is still in the shadow copy. So in that
-cycle the value itself still reads as the **old** one:
+one. What *arrives* — a pin's sample, a frame's fields and its `.rx` — fires
+`changed()` and `.rx` in the cycle it comes in, while the new value is still in
+the shadow copy. So in that cycle the value itself still reads as the **old**
+one, as `rising()` on a pin does.
+
+A `#variable` is the other way round, as `rising()` on one is: `changed(V)` is
+true in the cycle after the commit that changed V, and V reads as the **new**
+value there. That is also what makes it independent of the order of the rules —
+a rule reading `changed(V)` above the one writing V sees the change all the
+same:
 
 ```
 X = 1                      // X changes 0 -> 1
-println(X) ? changed(X)    // prints 0, not 1
+println(X) ? changed(X)    // prints 1, a cycle later
 ```
 
-This is the transaction model applied consistently, not a special case: an input
-sampled this cycle becomes readable the next one, and that holds for a changed
-variable too. Two consequences worth knowing:
+A rule that writes a variable and a later one that puts the old value back in
+the same cycle is no change. Two consequences worth knowing:
 
-- To act on a change *with the new value*, route the trigger through a variable.
-  It is delayed by exactly as much as the value, which puts them back in phase:
+- To act on an arrival *with the new value*, route the trigger through a
+  variable. It is delayed by exactly as much as the value, which puts them back
+  in phase:
 
   ```
   #variable fresh = 0
-  fresh = changed(X)
-  println(X) ? fresh         // prints 1
+  fresh = F201.rx
+  println(Speed) ? fresh     // the new speed
   ```
 
 - A source that changes **exactly once** never re-triggers, so `Y <- X` captures
@@ -1969,7 +1976,7 @@ storage as its buffer, so it is correct immediately.
 | `timeout(T)` | True for one cycle when timer T expires |
 | `elapsed(T)` | Milliseconds since T started |
 | `progress(T)` | Float 0.0-1.0: elapsed(T) / period, 1.0 when T is not running |
-| `changed(x)` | True if x changed this cycle |
+| `changed(x)` | True if x changed: a `#variable` at the last commit (it reads as the new value), a pin or a frame's field in the cycle it comes in |
 | `rising(x)` | True on a false→true edge of a `#digital` or a `#variable` |
 | `falling(x)` | True on a true→false edge of a `#digital` or a `#variable` |
 | `cycle()` | Current cycle number |

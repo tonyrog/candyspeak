@@ -109,17 +109,17 @@ writes the value back would fight you while you drag or type.
 
 | key      | toggle push | lamp action | slider dial value meter | plot | pixel |
 |----------|:-----------:|:-----------:|:-----------------------:|:----:|:-----:|
-| `kind`   | ✓           | ✓           | ✓                       | ✓    | ✓     |
-| `label`  | ✓           | ✓           | ✓                       | ✓    | ✓     |
-| `hidden` | ✓           | ✓           | ✓                       | ✓    | ✓     |
-| `trace`  | ✓           | ✓           | ✓                       | ✓    | ✓     |
-| `color`  | ✓           | ✓           | ✓                       | ✓    |       |
-| `min` `max` |          |             | ✓                       | ✓    |       |
-| `scale` `unit` |       |             | ✓                       | ✓    |       |
-| `axis` `id` `persist` `shape` `clip` | | |                     | ✓    |       |
-| `beam` `dot` `glow` `line` |  |       |                         | ✓    |       |
+| `kind`   | x           | x           | x                       | x    | x     |
+| `label`  | x           | x           | x                       | x    | x     |
+| `hidden` | x           | x           | x                       | x    | x     |
+| `trace`  | x           | x           | x                       | x    | x     |
+| `color`  | x           | x           | x                       | x    |       |
+| `min` `max` |          |             | x                       | x    |       |
+| `scale` `unit` |       |             | x                       | x    |       |
+| `axis` `id` `persist` `shape` `clip` | | |                     | x    |       |
+| `beam` `dot` `glow` `line` |  |       |                         | x    |       |
 
-If you use a key on a widget whose column has no ✓, the panel says so:
+If you use a key on a widget whose column has no x, the panel says so:
 
     panel: Led: min= unit= means nothing on a lamp, ignored
 
