@@ -1,0 +1,8 @@
+%% All follows R in `run'; frozen, as a loose rule would be, Q stayed 1 and K
+%% counted every cycle.
+{cycles, 8}.
+{modes, [seq, reactive]}.
+{checks, [
+  {final_var, "Q", 5},
+  {final_var, "K", 1}
+]}.

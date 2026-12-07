@@ -1,0 +1,26 @@
+// changed(V) on a #variable: its value changed at the last commit, so V is
+// already the new value, and the order of the rules does not matter. Read
+// before the rule that writes V, or in a module whose member a rule outside
+// it writes, a change is seen all the same. 5 -> 3 is a change (no edge);
+// a rule that writes V back to what it was is none.
+#variable N:8 = 0
+#variable V:8 = 0
+#variable Early = 0
+#variable New = 0
+Early = Early + 1 ? changed(V)       // before V's rules
+New = V ? changed(V)                 // the value with the change
+N = N + 1
+V = 5 ? N == 2
+V = 3 ? N == 4
+V = 9 ? N == 6                       // ...and back in the same cycle
+V = 3 ? N == 6
+
+#module M
+  #variable L:8 in = 0
+  #variable C = 0
+  C = C + 1 ? changed(L)
+#end
+#M m L = 0
+m.L = V                              // written from outside, after m's rules
+#variable MC = 0
+MC = m.C

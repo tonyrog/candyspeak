@@ -1,0 +1,21 @@
+// [i=a..b] <line> and [<op> i=a..b : <expr>]: written out before the grammar
+// sees the line, i a constant in each copy -- B[i] is B's own element.
+#define N 5
+#variable B[5] = 0
+#variable L[6] = 0
+#variable Car:6 = 0x15
+#variable Bits = 0
+#variable Up = 0
+#variable Pairs = 0
+#variable Ev = 0
+#variable None = 7
+#variable All = 0
+#local Packed = [| i=0..N-1 : B[i] << i]
+B[1] = 1, B[3] = 1
+Bits = Packed
+Up = [| i=0..4 : B[i] << (i+1)]                 // shifted one up
+[i=0..5] L[i] = (Car >> i) & 1                   // one rule per i
+Pairs = [+ i=1..4, j=i+1..4 : i*10 + j]          // stacked, j from i
+Ev = [+ i=0..9, i % 2 == 0 : 1]                  // a filter
+None = [+ i=1..0 : 1]                            // no values: 0
+All = [&& i=0..5 : L[i] == ((Car >> i) & 1)]     // L as Car says

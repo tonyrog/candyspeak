@@ -109,10 +109,16 @@ eval_test(File, Opts, Mode) ->
                  true -> " --settle";
                  _ -> ""
              end,
+    %% {sim, "file.csp"}: a simulation beside the program (csp --sim), the
+    %% world that writes its inputs.
+    Sim = case proplists:get_value(sim, Opts, none) of
+              none -> "";
+              SimF -> " --sim " ++ SimF
+          end,
     End = case proplists:get_value(time, Opts) of
               undefined -> io_lib:format("-c ~p", [Cycles]);
               Ms -> io_lib:format("-c 0 -T ~p", [Ms])
-          end ++ Settle,
+          end ++ Settle ++ Sim,
     Cmd = io_lib:format("~s ~s~s~s~s -s ~s -R ~s~s 2>&1",
                         [?CSP, RFlag, VFlag, SFlag, End, TmpState,
                          LibStr, File]),

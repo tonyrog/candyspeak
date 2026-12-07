@@ -5916,10 +5916,16 @@ NOINLINE int csp_parse_object(csp_rt_t* st, const token_t* tv, size_t n,
 // listing suppresses this implicit State test (csp_print.c OP_EQI) so bare rules
 // list back bare. Module-body rules keep their ENTER/LEAVE gating (sdef stays -1
 // there). Returns 1 if a wrap was applied (caller must clear it after the rule).
+//
+// A #local's formula is not wrapped: it is a definition, not an action, and
+// holds in every state -- a state machine's helpers (`#local GoUp = ...`) read
+// the same in its own states as in NORMAL. It writes nothing but itself, so
+// FAILSAFE stays an island all the same.
 NOINLINE static int wrap_normal_plus(csp_cstate_t* cs)
 {
-    if ((cs->sdef >= 0) || (cs->mdef != BAD_INDEX))
-	return 0;                       // inside #in or a module: no wrap
+    if ((cs->sdef >= 0) || (cs->mdef != BAD_INDEX) || cs->local_def ||
+	cs->sim_base)
+	return 0;                       // in #in, a module, a #local, a --sim: no wrap
     cs->sdefv[0] = STATE_INIT;
     cs->sdefv[1] = STATE_NORMAL;
     cs->n_sdef   = 2;
@@ -6482,18 +6488,549 @@ NOINLINE int csp_parse_states(csp_rt_t* st, token_t* tv, int ti, size_t n)
     return 0;
 }
 
+// One statement, tv[0] .. tv[num-1]: the grammar, then what it is. 0, or -1
+// with the error set.
+NOINLINE static int parse_stmt(csp_rt_t* st, token_t* tv, size_t num)
+{
+    csp_stmt_t sm;
+    int r = -1;
+
+    if (tv[0].t == NEWLINE)
+        r = 0;
+    // The grammar first, utils/candyspeak.y: what it does not have is a syntax
+    // error, before anything is declared. The parse functions rewrite tv,
+    // so it cannot come after them.
+    else if (csp_lr_line(tv, num, &sm) != 0) {
+        csp_set_error(st, ERR_SYNTAX);
+        r = -1;
+    }
+    // converted to the grammar's statement
+    else if ((sm.act == A_digital) || (sm.act == A_digital_pins))
+        r = csp_parse_digital(st, tv, &sm);
+    else if ((sm.act == A_analog) || (sm.act == A_analog_pins))
+        r = csp_parse_analog(st, tv, &sm);
+    else if ((sm.act == A_variable) || (sm.act == A_variable_init))
+        r = csp_parse_variable(st, tv, num, &sm);
+    else if ((sm.act == A_local) || (sm.act == A_local_init))
+        r = csp_parse_local(st, tv, num, &sm);
+    else if (sm.act == A_constant)
+        r = csp_parse_constant(st, tv, &sm);
+    else if ((sm.act == A_param) || (sm.act == A_param_init))
+        r = csp_parse_param(st, tv, &sm);
+    else if ((sm.act == A_timer) || (sm.act == A_timer_init))
+        r = csp_parse_timer(st, tv, num, &sm);
+    else if (sm.act == A_field)
+        r = csp_parse_field(st, tv, &sm);
+    else if (sm.act == A_buffer)
+        r = csp_parse_buffer(st, tv, &sm);
+    else if (sm.act == A_module)
+        r = csp_parse_module(st, tv, &sm);
+    else if (sm.act == A_end)
+        r = csp_parse_end(st);
+    else if ((tv[0].t == HASH) && (tv[1].t == T_IN)) {
+        r = csp_parse_in(st, tv, 2, num);
+    }
+    // #field needs no branch of its own: 'field' is not a reserved token, so
+    // it arrives as a WORD and find_decl_entry maps it like every other
+    // declaration keyword. ('can' still is reserved -- it is the transport
+    // option on #buffer -- which is exactly why #field DID need one.)
+    // Reserved tokens, so they never reach the WORD branch and
+    // get mistaken for a module instantiation.
+    else if ((tv[0].t == HASH) &&
+    	 ((tv[1].t == T_DISABLE) || (tv[1].t == T_ENABLE))) {
+        r = csp_parse_disable(st, tv, 2, num, (tv[1].t == T_DISABLE));
+    }
+    // #define is matched by hand, before find_decl_entry: it is not a token
+    // and it makes NO declaration, so neither the token table nor decl_table
+    // has a row for it. Same treatment as `bind`.
+    else if ((tv[0].t == HASH) && (tv[1].t == WORD) &&
+    	 (tv[1].v.str.len == 6) &&
+    	 (ro_memcmp(ros_define, tv[1].v.str.ptr, 6) == 0)) {
+        r = csp_parse_define(st, tv, 2, num);
+    }
+    else if ((tv[0].t == HASH) && (tv[1].t == WORD)) {
+        int i = find_decl_entry(tv[1].v.str.ptr,tv[1].v.str.len);
+        // `#variable out = 0`: `out` is a direction keyword, so the scanner
+        // hands it over as a token and not a WORD -- pmatch's {str, name}
+        // then simply does not match and the whole line reports "syntax
+        // error", which sends the reader to look at the punctuation. Nine
+        // words behave this way (out, in, pwm, pullup, can, big, little,
+        // integer, unsigned); say which one it was.
+        //
+        // Not after #when: what follows it is a CONDITION, not a name, and
+        // `#when !Busy' was refused as "! is a reserved word".
+        if ((i != D_WHEN) && (i != D_IMPORT) && (num > 2) &&
+    	(tv[2].t != WORD) &&
+    	(tv[2].t != NEWLINE) && (tv[2].t < T_LAST)) {
+    	if (csp_set_error(st, ERR_RESERVED_NAME))
+    	    csp_set_err_arg_rostr(st,
+    		0, (rostring_t)ro_ptr(&tok_table[tv[2].t].name));
+    	return -1;
+        }
+        if (i >= 0) {
+    	// #when declares no type: it makes a hidden #local for the
+    	// condition and gates the block on it. Nothing for the switch.
+    	if (i == D_WHEN)
+    	    r = csp_parse_when(st, tv, 2, num);
+    	else if (i == D_ELSE)
+    	    r = csp_parse_else(st, tv, 2, num);
+    	// #annotate is metadata for TOOLS that read the source -- a
+    	// widget kind, a tuning range, a property in prose. Skipped
+    	// ENTIRELY: not a declaration, never in a ROM, nothing on a
+    	// board. The tokens are already scanned, so dropping the line
+    	// is all there is to do. utils/candyspeak.erl checks that the
+    	// target exists; nothing checks the keys, on purpose -- the
+    	// tool named in the annotation owns that space.
+    	else if (i == D_ANNOTATE)
+    	    r = 0;
+    	else if (i == D_IMPORT)
+    	    r = csp_parse_import(st, tv, 2, num);
+    	else
+    	switch(decl_table_code(i)) {
+    	case DECL_STATES:  // '#' 'states' WORD ... WORD
+    	    r = csp_parse_states(st, tv, 2, num);
+    	    break;
+    	case DECL_ROUTE:
+    	    r = csp_parse_route(st, tv, &sm);
+    	    break;
+    	default:
+    	    r = -1;
+    	    csp_set_error(st, ERR_SYNTAX);
+    	    break;
+    	}
+        }
+        else {
+    	r = csp_parse_object(st, tv, num, &sm);
+        }
+    }
+    else if (tv[0].t == GT) {
+        r = csp_parse_immediate(st, tv, 1, num);
+    }
+    else if ((sm.act == A_pack) || (sm.act == A_unpack) ||
+    	 (sm.act == A_pack_guarded) || (sm.act == A_unpack_guarded))
+        r = csp_parse_pack(st, tv, num, &sm);   // <buf> <<=/>>= <fields>
+    else {
+        r = csp_parse_rule(st, tv, num, &sm);
+    }
+    return r;
+}
+
+#ifdef CSP_EXPAND
+/* ------------------------------------------------------------ expansion
+ *
+ *   [i=0..5] CLed[i] = (CarReq >> i) & 1          the line, once per i
+ *   #local Up = [| i=0..4 : UBtn[i] << i]          (t0 | t1 | ... | t4)
+ *
+ * A binder is `name=lo..hi'; more of them nest, the later inside the earlier,
+ * and a bound may use an earlier name (`i=0..4, j=i+1..5'). Any other item
+ * is a FILTER, a constant condition the values must meet (`i % 2 == 0').
+ * The name is a CONSTANT in each copy -- `B[i]' is B's own element, as cheap
+ * as a name -- and it must not be one the program has. A reduction's op is
+ * | & ^ + * && ||; with no values it is the op's identity.
+ *
+ * Done on the tokens, before the grammar sees the line: what comes out is an
+ * ordinary line, so nothing after this knows. A host's (CSP_EXPAND): a board
+ * that compiles takes the program from a host already written out.
+ */
+#define FOR_MAX   4        // names on one line
+#define FOR_COUNT 256      // copies one expansion may make
+
+typedef struct {
+    tstr_t name[FOR_MAX];
+    int32_t val[FOR_MAX];
+    int nb;
+    int count;
+} for_env_t;
+
+typedef int (*for_emit_t)(csp_rt_t* st, void* ctx, const for_env_t* e);
+
+static int tstr_same(const tstr_t* a, const tstr_t* b)
+{
+    return (a->len == b->len) && (memcmp(a->ptr, b->ptr, a->len) == 0);
+}
+
+// tv[a] .. tv[b-1] with every name the expansion has as its value. A name
+// after a '.' is a part or a member, one before a '(' a call: not these.
+static void for_subst(token_t* tv, int a, int b, const for_env_t* e)
+{
+    int k, j;
+
+    for (k = a; k < b; k++) {
+	if (tv[k].t != WORD)
+	    continue;
+	if (((k > 0) && (tv[k-1].t == DOT)) ||
+	    ((k + 1 < b) && (tv[k+1].t == LP)))
+	    continue;
+	for (j = e->nb - 1; j >= 0; j--) {
+	    if (tstr_same(&tv[k].v.str, &e->name[j])) {
+		tv[k].t = INT;
+		tv[k].v.val.i = e->val[j];
+		break;
+	    }
+	}
+    }
+}
+
+// Where the item at a ends: the next ',' outside brackets, or b. With
+// dd, the item's '..' outside brackets (-1 when there is none).
+static int for_item(const token_t* tv, int a, int b, int* dd)
+{
+    int d = 0;
+
+    *dd = -1;
+    for (; a < b; a++) {
+	tok_t t = tv[a].t;
+	if ((t == LP) || (t == LB))
+	    d++;
+	else if ((t == RP) || (t == RB))
+	    d--;
+	else if (d == 0) {
+	    if (t == COMMA)
+		break;
+	    if ((t == DOTDOT) && (*dd < 0))
+		*dd = a;
+	}
+    }
+    return a;
+}
+
+// The ']' that closes the '[' at a, or -1.
+static int for_close(const token_t* tv, int a, int n)
+{
+    int d = 0;
+
+    for (; a < n; a++) {
+	if (tv[a].t == LB)
+	    d++;
+	else if ((tv[a].t == RB) && (--d == 0))
+	    return a;
+    }
+    return -1;
+}
+
+// tv[a] .. tv[b-1], the expansion's names put in, as a constant.
+static int for_eval(csp_rt_t* st, const token_t* tv, int a, int b,
+		    const for_env_t* e, token_t* sc, int32_t* v)
+{
+    value_t x;
+
+    if (b <= a) {
+	csp_set_error(st, ERR_SYNTAX);
+	return -1;
+    }
+    memcpy(sc, &tv[a], (b - a) * sizeof(token_t));
+    for_subst(sc, 0, b - a, e);
+    if (csp_const_val(st, sc, 0, b - a, V_INTEGER, &x) < 0) {
+	csp_clr_error(st);
+	csp_set_error(st, ERR_FOR_CONST);
+	return -1;
+    }
+    *v = x.i;
+    return 0;
+}
+
+// Is s a name the program, or the expansion, already has?
+static int for_taken(csp_rt_t* st, const for_env_t* e, const tstr_t* s)
+{
+    vtype_t vt;
+    value_t v;
+    int j;
+
+    for (j = 0; j < e->nb; j++)
+	if (tstr_same(&e->name[j], s))
+	    return 1;
+    return (csp_lookup_decl(st, s) != BAD_INDEX) ||
+	(def_lookup_local(st, s) != BAD_INDEX) ||
+	(lookup_state(st, s) >= 0) ||
+	def_lookup(st, s, &vt, &v);
+}
+
+// Every combination the items tv[a] .. tv[b-1] allow, emit called with each.
+static int for_walk(csp_rt_t* st, const token_t* tv, int a, int b,
+		    for_env_t* e, token_t* sc, for_emit_t emit, void* ctx)
+{
+    int x, dd, nxt;
+    int32_t lo, hi, v;
+
+    if (a >= b) {
+	if (++e->count > FOR_COUNT) {
+	    if (csp_set_error(st, ERR_TOO_MANY_PARTS))
+		csp_set_err_arg_int(st, 0, FOR_COUNT);
+	    return -1;
+	}
+	return emit(st, ctx, e);
+    }
+    x = for_item(tv, a, b, &dd);
+    nxt = (x < b) ? x + 1 : b;
+    if ((tv[a].t == WORD) && (a + 1 < x) && (tv[a+1].t == EQ) && (dd > a)) {
+	if (for_taken(st, e, &tv[a].v.str)) {
+	    if (csp_set_error(st, ERR_FOR_SHADOW)) {
+		csp_set_err_arg_tstr(st, 0, &tv[a].v.str);
+		csp_set_err_arg_tstr(st, 1, &tv[a].v.str);
+	    }
+	    return -1;
+	}
+	if (e->nb >= FOR_MAX) {
+	    if (csp_set_error(st, ERR_TOO_MANY_PARTS))
+		csp_set_err_arg_int(st, 0, FOR_MAX);
+	    return -1;
+	}
+	if ((for_eval(st, tv, a + 2, dd, e, sc, &lo) < 0) ||
+	    (for_eval(st, tv, dd + 1, x, e, sc, &hi) < 0))
+	    return -1;
+	e->name[e->nb++] = tv[a].v.str;
+	for (v = lo; v <= hi; v++) {
+	    e->val[e->nb - 1] = v;
+	    if (for_walk(st, tv, nxt, b, e, sc, emit, ctx) < 0) {
+		e->nb--;
+		return -1;
+	    }
+	}
+	e->nb--;
+	return 0;
+    }
+    if (for_eval(st, tv, a, x, e, sc, &v) < 0)
+	return -1;
+    return v ? for_walk(st, tv, nxt, b, e, sc, emit, ctx) : 0;
+}
+
+static int is_redop(tok_t t)
+{
+    return (t == BAR) || (t == AMP) || (t == CIRC) || (t == PLUS) ||
+	(t == ASTERISK) || (t == AMPAMP) || (t == BARBAR);
+}
+
+typedef struct {
+    token_t* out;
+    int no;
+    const token_t* body;
+    int nbody;
+    token_t op;
+    int first;
+} red_ctx_t;
+
+static int too_long(csp_rt_t* st)
+{
+    if (csp_set_error(st, ERR_TOO_MANY_TOKENS))
+	csp_set_err_arg_int(st, 0, MAX_LINE_TOKENS);
+    return -1;
+}
+
+// One term of a reduction: (body), its names put in, after the op.
+static int red_emit(csp_rt_t* st, void* ctx, const for_env_t* e)
+{
+    red_ctx_t* c = (red_ctx_t*) ctx;
+
+    if (c->no + c->nbody + 3 > MAX_LINE_TOKENS)
+	return too_long(st);
+    if (!c->first)
+	c->out[c->no++] = c->op;
+    c->first = 0;
+    c->out[c->no].t = LP;
+    c->no++;
+    memcpy(&c->out[c->no], c->body, c->nbody * sizeof(token_t));
+    for_subst(c->out, c->no, c->no + c->nbody, e);
+    c->no += c->nbody;
+    c->out[c->no].t = RP;
+    c->no++;
+    return 0;
+}
+
+// Every `[<op> i=a..b, ... : <expr>]' on the line written out in place, the
+// outermost first -- an inner one is then written out once per value of the
+// outer names, with them put in.
+NOINLINE static int for_reduce(csp_rt_t* st, token_t* tv, size_t* np)
+{
+    token_t out[MAX_LINE_TOKENS];
+    token_t sc[MAX_LINE_TOKENS];
+    for_env_t e;
+    red_ctx_t c;
+    int n = (int) *np;
+    int k, m, col, dd;
+
+    for (k = 0; k + 3 < n; k++) {
+	if ((tv[k].t != LB) || !is_redop(tv[k+1].t) ||
+	    (tv[k+2].t != WORD) || (tv[k+3].t != EQ))
+	    continue;
+	if ((m = for_close(tv, k, n)) < 0) {
+	    csp_set_error(st, ERR_SYNTAX);
+	    return -1;
+	}
+	// the ':' after the items, outside brackets
+	for (col = k + 2; col < m; col = for_item(tv, col, m, &dd) + 1) {
+	    int j, d = 0;
+	    for (j = col; j < m; j++) {
+		if ((tv[j].t == LP) || (tv[j].t == LB)) d++;
+		else if ((tv[j].t == RP) || (tv[j].t == RB)) d--;
+		else if ((d == 0) && ((tv[j].t == COLON) || (tv[j].t == COMMA)))
+		    break;
+	    }
+	    if ((j < m) && (tv[j].t == COLON)) {
+		col = j;
+		break;
+	    }
+	    col = j;
+	    if (j >= m)
+		break;
+	}
+	if ((col >= m) || (tv[col].t != COLON) || (col + 1 >= m)) {
+	    csp_set_error(st, ERR_SYNTAX);
+	    return -1;
+	}
+	memcpy(out, tv, k * sizeof(token_t));
+	c.out = out;
+	c.no = k;
+	c.body = &tv[col + 1];
+	c.nbody = m - col - 1;
+	c.op = tv[k+1];
+	c.first = 1;
+	e.nb = 0;
+	e.count = 0;
+	out[c.no].t = LP;
+	c.no++;
+	if (for_walk(st, tv, k + 2, col, &e, sc, red_emit, &c) < 0)
+	    return -1;
+	if (c.first) {                  // no values: the op's identity
+	    out[c.no].t = INT;
+	    out[c.no].v.val.i = (c.op.t == AMP) ? -1 :
+		((c.op.t == ASTERISK) || (c.op.t == AMPAMP)) ? 1 : 0;
+	    c.no++;
+	}
+	if (c.no + 1 + (n - m - 1) > MAX_LINE_TOKENS)
+	    return too_long(st);
+	out[c.no].t = RP;
+	c.no++;
+	memcpy(&out[c.no], &tv[m + 1], (n - m - 1) * sizeof(token_t));
+	c.no += n - m - 1;
+	memcpy(tv, out, c.no * sizeof(token_t));
+	n = c.no;
+	k--;                            // from here again: an inner one
+    }
+    *np = (size_t) n;
+    return 0;
+}
+
+typedef struct {
+    char* line;                         // the source line, scanned again
+    token_t* tv;                        // for each copy
+} line_ctx_t;
+
+// One copy of a `[...] <statement>' line: scanned again -- the parse
+// functions write in the tokens -- the names put in, compiled.
+static int line_emit(csp_rt_t* st, void* ctx, const for_env_t* e)
+{
+    line_ctx_t* c = (line_ctx_t*) ctx;
+    size_t num = MAX_LINE_TOKENS;
+    int b;
+
+    if (csp_scan_line(st, c->line, c->tv, &num) < 0)
+	return -1;
+    b = for_close(c->tv, 0, (int) num);
+    num -= (size_t)(b + 1);
+    memmove(c->tv, &c->tv[b + 1], num * sizeof(token_t));
+    if (num == 0) {
+	csp_set_error(st, ERR_SYNTAX);
+	return -1;
+    }
+    for_subst(c->tv, 0, (int) num, e);
+    if (for_reduce(st, c->tv, &num) < 0)
+	return -1;
+    return parse_stmt(st, c->tv, num);
+}
+
+// The line str, tv its tokens: a `[i=a..b, ...] <statement>' compiled once
+// for each combination, or any other line once.
+NOINLINE static int for_line(csp_rt_t* st, char* str, token_t* tv, size_t num)
+{
+    token_t copy[MAX_LINE_TOKENS];
+    token_t sc[MAX_LINE_TOKENS];
+    line_ctx_t c;
+    for_env_t e;
+    int b;
+
+    if ((num < 4) || (tv[0].t != LB) || (tv[1].t != WORD) || (tv[2].t != EQ)) {
+	if (for_reduce(st, tv, &num) < 0)
+	    return -1;
+	return parse_stmt(st, tv, num);
+    }
+    if ((b = for_close(tv, 0, (int) num)) < 0) {
+	csp_set_error(st, ERR_SYNTAX);
+	return -1;
+    }
+    c.line = str;
+    c.tv = copy;
+    e.nb = 0;
+    e.count = 0;
+    return for_walk(st, tv, 1, b, &e, sc, line_emit, &c);
+}
+#endif
+
+/* ------------------------------------------------------------ --sim
+ *
+ * A simulation is a program of its own, compiled after the program it drives
+ * and run in the same cycles. It is the WORLD: it writes the program's
+ * inputs and reads its outputs, and nothing else of it -- not a variable,
+ * not a state, not a timer -- so the program cannot come to depend on it,
+ * and leaving it out on a board leaves the program as it was. The program's
+ * #constants it may read: they are the drawing it was built from.
+ */
+NOINLINE static int sim_check(csp_rt_t* st, const token_t* tv, size_t num)
+{
+    int k, d = 0, rhs = 0;
+    int decl_line = (num > 1) && (tv[0].t == HASH);
+
+    for (k = 0; k < (int) num; k++) {
+	index_t ix;
+	int kind, write;
+
+	switch (tv[k].t) {
+	case LP: case LB: d++; continue;
+	case RP: case RB: d--; continue;
+	case QUEST: if (d == 0) rhs = 2; continue;
+	case EQ: case RIMP: if ((d == 0) && (rhs == 0)) rhs = 1; continue;
+	case COMMA: if ((d == 0) && (rhs == 1)) rhs = 0; continue;
+	case WORD: break;
+	default: continue;
+	}
+	// a part or a member, a call, a declaration's own new name
+	if (((k > 0) && (tv[k-1].t == DOT)) ||
+	    ((k + 1 < (int) num) && (tv[k+1].t == LP)) ||
+	    (decl_line && (k <= 2)))
+	    continue;
+	if ((ix = csp_lookup_decl(st, &tv[k].v.str)) == BAD_INDEX)
+	    continue;
+	if (INDEX(ix) >= st->cs->sim_base)
+	    continue;                   // its own
+	kind = decl(st, INDEX(ix), type);
+	write = !decl_line && (rhs == 0) && (d == 0);
+	if ((kind == DECL_CONSTANT) && !write)
+	    continue;
+	if ((kind != DECL_DIGITAL) && (kind != DECL_ANALOG)) {
+	    if (csp_set_error(st, ERR_SIM_NAME))
+		csp_set_err_arg_tstr(st, 0, &tv[k].v.str);
+	    return -1;
+	}
+	if (write && !(decl(st, INDEX(ix), dir) & DIR_IN)) {
+	    if (csp_set_error(st, ERR_SIM_WRITE))
+		csp_set_err_arg_tstr(st, 0, &tv[k].v.str);
+	    return -1;
+	}
+    }
+    return 0;
+}
+
 NOINLINE int csp_parse(csp_rt_t* st, char* str)
 {
     token_t tv[MAX_LINE_TOKENS];
     size_t num = MAX_LINE_TOKENS;
     reg_allocator_t alloc;
-    csp_stmt_t sm;
     int n;
 
     st->cs->ap = &alloc;
     csp_stack_mark();     // tv[MAX_LINE_TOKENS] is already on the stack here
     while((n = csp_scan_line(st, str, tv, &num)) > 0) {
-	int r = -1;
+	int r;
+	char* line = str;
 	str += n;
 	alloc_init(st->cs->ap);
 	// A FRESH ERROR SLATE PER LINE. csp_set_error only writes when the slot is
@@ -6512,123 +7049,15 @@ NOINLINE int csp_parse(csp_rt_t* st, char* str)
 	// The REPL never saw it because csp_process_line clears the error itself
 	// before each line. This is the same thing for the file path.
 	csp_clr_error(st);
-
-	if (tv[0].t == NEWLINE)
-	    r = 0;
-	// The grammar first, utils/candyspeak.y: what it does not have is a syntax
-	// error, before anything is declared. The parse functions rewrite tv,
-	// so it cannot come after them.
-	else if (csp_lr_line(tv, num, &sm) != 0) {
-	    csp_set_error(st, ERR_SYNTAX);
+	if (st->cs->sim_base && (sim_check(st, tv, num) < 0))
 	    r = -1;
-	}
-	// converted to the grammar's statement
-	else if ((sm.act == A_digital) || (sm.act == A_digital_pins))
-	    r = csp_parse_digital(st, tv, &sm);
-	else if ((sm.act == A_analog) || (sm.act == A_analog_pins))
-	    r = csp_parse_analog(st, tv, &sm);
-	else if ((sm.act == A_variable) || (sm.act == A_variable_init))
-	    r = csp_parse_variable(st, tv, num, &sm);
-	else if ((sm.act == A_local) || (sm.act == A_local_init))
-	    r = csp_parse_local(st, tv, num, &sm);
-	else if (sm.act == A_constant)
-	    r = csp_parse_constant(st, tv, &sm);
-	else if ((sm.act == A_param) || (sm.act == A_param_init))
-	    r = csp_parse_param(st, tv, &sm);
-	else if ((sm.act == A_timer) || (sm.act == A_timer_init))
-	    r = csp_parse_timer(st, tv, num, &sm);
-	else if (sm.act == A_field)
-	    r = csp_parse_field(st, tv, &sm);
-	else if (sm.act == A_buffer)
-	    r = csp_parse_buffer(st, tv, &sm);
-	else if (sm.act == A_module)
-	    r = csp_parse_module(st, tv, &sm);
-	else if (sm.act == A_end)
-	    r = csp_parse_end(st);
-	else if ((tv[0].t == HASH) && (tv[1].t == T_IN)) {
-	    r = csp_parse_in(st, tv, 2, num);
-	}
-	// #field needs no branch of its own: 'field' is not a reserved token, so
-	// it arrives as a WORD and find_decl_entry maps it like every other
-	// declaration keyword. ('can' still is reserved -- it is the transport
-	// option on #buffer -- which is exactly why #field DID need one.)
-	// Reserved tokens, so they never reach the WORD branch and
-	// get mistaken for a module instantiation.
-	else if ((tv[0].t == HASH) &&
-		 ((tv[1].t == T_DISABLE) || (tv[1].t == T_ENABLE))) {
-	    r = csp_parse_disable(st, tv, 2, num, (tv[1].t == T_DISABLE));
-	}
-	// #define is matched by hand, before find_decl_entry: it is not a token
-	// and it makes NO declaration, so neither the token table nor decl_table
-	// has a row for it. Same treatment as `bind`.
-	else if ((tv[0].t == HASH) && (tv[1].t == WORD) &&
-		 (tv[1].v.str.len == 6) &&
-		 (ro_memcmp(ros_define, tv[1].v.str.ptr, 6) == 0)) {
-	    r = csp_parse_define(st, tv, 2, num);
-	}
-	else if ((tv[0].t == HASH) && (tv[1].t == WORD)) {
-	    int i = find_decl_entry(tv[1].v.str.ptr,tv[1].v.str.len);
-	    // `#variable out = 0`: `out` is a direction keyword, so the scanner
-	    // hands it over as a token and not a WORD -- pmatch's {str, name}
-	    // then simply does not match and the whole line reports "syntax
-	    // error", which sends the reader to look at the punctuation. Nine
-	    // words behave this way (out, in, pwm, pullup, can, big, little,
-	    // integer, unsigned); say which one it was.
-	    //
-	    // Not after #when: what follows it is a CONDITION, not a name, and
-	    // `#when !Busy' was refused as "! is a reserved word".
-	    if ((i != D_WHEN) && (i != D_IMPORT) && (num > 2) &&
-		(tv[2].t != WORD) &&
-		(tv[2].t != NEWLINE) && (tv[2].t < T_LAST)) {
-		if (csp_set_error(st, ERR_RESERVED_NAME))
-		    csp_set_err_arg_rostr(st,
-			0, (rostring_t)ro_ptr(&tok_table[tv[2].t].name));
-		return -1;
-	    }
-	    if (i >= 0) {
-		// #when declares no type: it makes a hidden #local for the
-		// condition and gates the block on it. Nothing for the switch.
-		if (i == D_WHEN)
-		    r = csp_parse_when(st, tv, 2, num);
-		else if (i == D_ELSE)
-		    r = csp_parse_else(st, tv, 2, num);
-		// #annotate is metadata for TOOLS that read the source -- a
-		// widget kind, a tuning range, a property in prose. Skipped
-		// ENTIRELY: not a declaration, never in a ROM, nothing on a
-		// board. The tokens are already scanned, so dropping the line
-		// is all there is to do. utils/candyspeak.erl checks that the
-		// target exists; nothing checks the keys, on purpose -- the
-		// tool named in the annotation owns that space.
-		else if (i == D_ANNOTATE)
-		    r = 0;
-		else if (i == D_IMPORT)
-		    r = csp_parse_import(st, tv, 2, num);
-		else
-		switch(decl_table_code(i)) {
-		case DECL_STATES:  // '#' 'states' WORD ... WORD
-		    r = csp_parse_states(st, tv, 2, num);
-		    break;
-		case DECL_ROUTE:
-		    r = csp_parse_route(st, tv, &sm);
-		    break;
-		default:
-		    r = -1;
-		    csp_set_error(st, ERR_SYNTAX);
-		    break;
-		}
-	    }
-	    else {
-		r = csp_parse_object(st, tv, num, &sm);
-	    }
-	}
-	else if (tv[0].t == GT) {
-	    r = csp_parse_immediate(st, tv, 1, num);
-	}
-	else if ((sm.act == A_pack) || (sm.act == A_unpack) ||
-		 (sm.act == A_pack_guarded) || (sm.act == A_unpack_guarded))
-	    r = csp_parse_pack(st, tv, num, &sm);   // <buf> <<=/>>= <fields>
 	else {
-	    r = csp_parse_rule(st, tv, num, &sm);
+#ifdef CSP_EXPAND
+	    r = for_line(st, line, tv, num);
+#else
+	    (void) line;
+	    r = parse_stmt(st, tv, num);
+#endif
 	}
 	if (r < 0)
 	    return -1;

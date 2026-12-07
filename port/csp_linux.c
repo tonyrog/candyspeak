@@ -89,6 +89,7 @@ static const char* imp_cur_file = NULL;      // a "path" is relative to this
 static const char* imp_done[MAX_IMPORTED];
 static int         imp_ndone = 0;
 static const char* deps_file = NULL;         // --deps=FILE
+static const char* sim_file = NULL;          // --sim=FILE, the world beside it
 static const char* object_name = NULL;       // -O's argument, the deps target
 #endif
 
@@ -1751,6 +1752,7 @@ static struct option long_options[] = {
     {"set",          required_argument, 0,  1021},
     {"root",         required_argument, 0,  1016},
     {"deps",         required_argument, 0,  1017},
+    {"sim",          required_argument, 0,  1024},
     {"delta",        no_argument,       0,  1018},
 #if defined(CSP_HAVE_FIRED)
     {"fired",        no_argument,       0,  1019},
@@ -1905,6 +1907,8 @@ void usage(const char* prog)
     fprintf(stderr, "      --fired          -Lerlang -Q also prints {fired,Cycle,[Rule...]} and\n");
     fprintf(stderr, "                       {clock,Cycle,Ms} every cycle\n");
 #endif
+    fprintf(stderr, "      --sim=FILE       A simulation beside the program: it writes the\n");
+    fprintf(stderr, "                       program's inputs, reads its outputs; never in -C\n");
     fprintf(stderr, "      --deps=FILE      Write every file loaded, imports included, as a\n");
     fprintf(stderr, "                       make rule for -O's file, each after what it imports\n");
     fprintf(stderr, "      --virtual-time   Jump the clock to the next timer instead of sleeping\n");
@@ -2159,6 +2163,24 @@ void cycle_input_values(csp_rt_t* st, token_t* tv, size_t num)
 	    // Not a part. `obj.field` would land here; it is not supported, and
 	    // falling through would silently write the OBJECT's own value.
 	    i += 5;
+	    continue;
+	}
+	// `B[2]=1': an array's element, as a rule writes it. It used to fall
+	// through to nothing, so a row pressing one button of an array did not.
+	if (((i+5) < (int)num) &&
+	    (tv[i].t == WORD) && (tv[i+1].t == LB) && (tv[i+2].t == INT) &&
+	    (tv[i+3].t == RB) && (tv[i+4].t == EQ) &&
+	    ((tv[i+5].t == INT) || (tv[i+5].t == FLT))) {
+	    index_t ix = csp_lookup_decl(st, &tv[i].v.str);
+	    ivalue_t k = tv[i+2].v.val.i;
+	    if ((ix != BAD_INDEX) && (k >= 0) &&
+		(k < (ivalue_t) csp_array_len(st, INDEX(ix))))
+		csp_set_value(st, MAKE_INDEX(0, INDEX(ix) + (index_t) k),
+			      tv[i+5].v.val);
+	    else
+		fprintf(stderr, "stimulus: no element %.*s[%d]\n",
+			tv[i].v.str.len, tv[i].v.str.ptr, (int) k);
+	    i += 6;
 	    continue;
 	}
 	if ((tv[i].t == WORD) && (tv[i+1].t == EQ) &&
@@ -2550,6 +2572,9 @@ int main(int argc, char** argv)
 	case 1017:   // --deps=FILE: every file loaded, as a make rule
 	    deps_file = optarg;
 	    break;
+	case 1024:   // --sim=FILE: a simulation, compiled after the program
+	    sim_file = optarg;
+	    break;
 #endif
 	case 1018:   // --delta: -Q dumps only what changed, see csp_dump_delta
 	    csp_dump_delta = 1;
@@ -2877,6 +2902,29 @@ int main(int argc, char** argv)
 	    }
 	    exit(1);
 	}
+    }
+    // --sim: the world the program runs in, after it. Not in an image: a
+    // board has the real one.
+    if (sim_file) {
+	if (compile) {
+	    fprintf(stderr, "--sim: a simulation runs beside the program, it is "
+		    "never compiled into an image\n");
+	    exit(1);
+	}
+	if ((fin = fopen(sim_file, "r")) == NULL) {
+	    fprintf(stderr, "unable to open file '%s'\n", sim_file);
+	    exit(1);
+	}
+	state.cs->sim_base = state.ps.nd;
+	if ((r = parse_file(&state, sim_file, fin)) < 0) {
+	    if (r != -2) {
+		fprintf(stderr, "%s:%d ", sim_file, state.ps.line);
+		print_error(&state);
+	    }
+	    exit(1);
+	}
+	fclose(fin);
+	state.cs->sim_base = 0;
     }
 #endif
 

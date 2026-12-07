@@ -157,6 +157,14 @@ extern rochar s_err_index_not_const[79] RODATA;
 #define ros_err_index_not_const ((rostring_t) s_err_index_not_const)
 extern rochar s_err_expr_depth[84] RODATA;
 #define ros_err_expr_depth ((rostring_t) s_err_expr_depth)
+extern rochar s_err_for_shadow[69] RODATA;
+#define ros_err_for_shadow ((rostring_t) s_err_for_shadow)
+extern rochar s_err_for_const[88] RODATA;
+#define ros_err_for_const ((rostring_t) s_err_for_const)
+extern rochar s_err_sim_name[82] RODATA;
+#define ros_err_sim_name ((rostring_t) s_err_sim_name)
+extern rochar s_err_sim_write[87] RODATA;
+#define ros_err_sim_write ((rostring_t) s_err_sim_write)
 extern rochar s_LP[2] RODATA;
 #define ros_LP ((rostring_t) s_LP)
 extern rochar s_RP[2] RODATA;

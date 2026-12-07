@@ -87,6 +87,10 @@ err_block_open #%s opened on line %d was never closed
 err_block_depth blocks nest at most %d deep -- #in, #when and #module together
 err_index_not_const a buffer byte range is fixed when the program is built -- %s is not a constant
 err_expr_depth an expression nests at most %d deep -- operands, parentheses and arguments together
+err_for_shadow %s in [%s=..] is already a name -- an expansion needs one of its own
+err_for_const a bound or a filter in [..] is fixed when the program is built -- it must be a constant
+err_sim_name %s is the program's -- a simulation sees only its #digital, #analog and #constant
+err_sim_write %s is an output of the program -- a simulation writes its inputs and reads its outputs
 LP (
 RP )
 COLON :

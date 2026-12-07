@@ -1,0 +1,10 @@
+%% V changes twice (0 -> 5, 5 -> 3); the 9 at N == 6 is taken back. Early
+%% sees both, a cycle after each commit, and New holds 3, the value it saw.
+%% m.L follows V a cycle later and m sees both of its changes too.
+{cycles, 12}.
+{modes, [seq, reactive]}.
+{checks, [
+  {final_var, "Early", 2},
+  {final_var, "New", 3},
+  {final_var, "MC", 2}
+]}.

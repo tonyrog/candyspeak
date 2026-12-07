@@ -594,7 +594,10 @@ local(Ln, N, Res, Opts, X, S0 = #{decls := Ds, nd := Ix, env := Env, menv := Me}
     Zero = case Type of float -> 0.0; _ -> 0 end,
     S2 = S1#{decls := [{decl, Ix, local, [], var_opts(Size, none, Type, Zero)} | Ds],
 	     nd := Ix + 1},
-    item({rule, Ln, [{'=', Ln, {field, Ln, {'WORD', Ln, N}}, X}], undefined}, S2).
+    %% a definition: it holds in every state, no implicit INIT/NORMAL gate
+    S3 = item({rule, Ln, [{'=', Ln, {field, Ln, {'WORD', Ln, N}}, X}], undefined},
+	      S2#{formula => true}),
+    maps:remove(formula, S3).
 
 %% `#local X in' (out, inout): a member an object line binds -- named, and
 %% its formula, when it has one, a rule as any local's.
@@ -748,6 +751,7 @@ push_block(B, S = #{blocks := Bs}) -> S#{blocks := [B | Bs]}.
 
 %% A rule outside every #in (and module) runs in INIT and NORMAL only, and
 %% says so: implicit.
+implicit(#{formula := true}) -> [];
 implicit(#{blocks := Bs}) ->
     case lists:keymember(in, 1, Bs) orelse lists:keymember(module, 1, Bs) of
 	true -> [];

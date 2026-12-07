@@ -840,10 +840,14 @@ typedef uint32_t xindex_t;
 #define XGLOBAL(x)    ((xindex_t)(index_t)(x))
 
 #define MAX_PARSE_STACK_DEPTH 10
+// A line's tokens. On a host the line may be an expansion (CSP_EXPAND): one
+// `[| i=0..5 : B[i] << i]' is six terms of eight tokens. A token's position
+// is a byte in the grammar's values (LR_IV), so 255 is the ceiling.
 #ifdef CSP_EMBEDDED
 #define MAX_LINE_TOKENS 24
 #else
-#define MAX_LINE_TOKENS 64
+#define MAX_LINE_TOKENS 240
+#define CSP_EXPAND          // `[i=a..b] <line>' and `[op i=a..b : <expr>]'
 #endif
 
 #define CSP_TRUE  1   // a comparison is 1 or 0, as in C
@@ -1801,6 +1805,14 @@ typedef enum {
     // with a dozen arguments, parentheses a dozen deep. It used to overrun
     // the parser's stack arrays.
     ERR_EXPR_DEPTH,
+    // `[i=0..4] ...': i is a name the program already has. An expansion's
+    // name that quietly meant the variable would be a wrong program.
+    ERR_FOR_SHADOW,
+    // A bound or a filter of `[i=a..b, ...]' that is not a constant.
+    ERR_FOR_CONST,
+    // A --sim file naming the program's own state, or writing its output.
+    ERR_SIM_NAME,
+    ERR_SIM_WRITE,
 } csp_err_t;
 
 // parser state, save state before parse
@@ -1983,6 +1995,10 @@ typedef struct {
     // assignment to any other local; this is what lets the declaration emit the
     // single assignment that defines it.
     index_t  local_def;
+    // A SIMULATION is being compiled (--sim): the program's declarations are
+    // the ones below this. It sees the program through its pins only -- writes
+    // its inputs, reads its pins -- and its rules run in every state. 0: none.
+    index_t  sim_base;
 } csp_cstate_t;
 
 // Everything that only matters while a CYCLE runs: the evaluator's registers,

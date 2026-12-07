@@ -1,0 +1,17 @@
+// A #local outside every block is a definition: it holds in every state, a
+// user state too, and not only in INIT and NORMAL as a loose rule does. A
+// state machine's helpers are written once at the top and read the same in
+// each of its states.
+#states run
+#variable R:6 = 0
+#variable K = 0
+#variable Q = 0
+#local All = R | 1
+#in INIT
+  State = run
+#end
+#in run
+  R = 4
+  K = K + 1 ? All == 1     // only before R = 4 is seen
+  Q = All
+#end

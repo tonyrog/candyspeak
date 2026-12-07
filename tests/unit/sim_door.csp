@@ -1,0 +1,12 @@
+// A door controller, and its door as a simulation (tests/unit/sim/door.csp,
+// csp --sim): the simulation writes the controller's inputs -- the limit
+// switch -- and reads its outputs -- the motor. Open is asked for once; the
+// controller runs the motor until the switch says open, which only the
+// simulated door can make true.
+#digital Open in 1
+#digital Motor out 2
+#variable Done = 0
+#variable Asked = 0
+Asked = 1 ? cycle() == 2
+Motor = Asked && !Open
+Done = 1 ? Asked && Open

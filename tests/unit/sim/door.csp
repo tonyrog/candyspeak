@@ -1,0 +1,5 @@
+// The door to sim_door.csp: it opens a step a cycle while the motor runs,
+// and the limit switch closes at 5.
+#variable Pos = 0
+Pos = Pos + 1 ? Motor && Pos < 5
+Open = Pos >= 5

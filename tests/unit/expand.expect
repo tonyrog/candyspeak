@@ -1,0 +1,14 @@
+%% 12+13+14+23+24+34 = 120; five even numbers in 0..9; 0x15 is 1,0,1,0,1,0.
+{cycles, 4}.
+{modes, [seq, reactive]}.
+{checks, [
+  {final_var, "Bits", 10},
+  {final_var, "Up", 20},
+  {final_var, "Pairs", 120},
+  {final_var, "Ev", 5},
+  {final_var, "None", 0},
+  {final_var, "All", 1},
+  {final_var, "L[0]", 1},
+  {final_var, "L[1]", 0},
+  {final_var, "L[4]", 1}
+]}.

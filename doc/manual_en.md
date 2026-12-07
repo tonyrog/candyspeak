@@ -624,6 +624,33 @@ name, and an index past the end is caught there and then.
 index outside the array reports `index out of range` and the access is skipped —
 the value is wrong, but nothing outside the array is read or written.
 
+#### Expansion: `[i=a..b]`
+
+A line, or a part of an expression, can be written once for a range of values:
+
+```
+[i=0..5] CLed[i] = (CarReq >> i) & 1          // six rules, one per i
+#local Up = [| i=0..4 : UBtn[i] << i]          // UBtn[0] | UBtn[1] << 1 | ...
+Pairs = [+ i=1..4, j=i+1..4 : i*10 + j]        // nested, j's range from i
+Even  = [+ i=0..9, i % 2 == 0 : 1]             // a filter
+```
+
+`[<names>] <line>` at the start of a line makes one copy of the line for each
+combination; `[<op> <names> : <expr>]` inside an expression joins the copies
+of `<expr>` with `<op>` — one of `| & ^ + * && ||`. With no values at all it is
+the operator's identity (0, or 1 for `*` and `&&`, -1 for `&`).
+
+A name is `name=lo..hi`; a later one may use an earlier one in its bounds. Any
+other item is a **filter**, a condition the values must meet. Bounds and filters
+are constants — numbers, `#define`s, `#constant`s. In each copy the name is a
+constant too, so `UBtn[i]` is that element itself and costs nothing. The name
+must not be one the program already has: `[i=0..3]` next to a `#variable i` is
+an error, not a quiet choice between the two.
+
+The expansion is done before the line is compiled — what is compiled, and what
+`/list` shows, is the written-out lines. A line may hold at most 240 tokens
+after it, an expansion at most 256 copies.
+
 #### Limits
 
 - An array inside a *named object* (`obj.A[i]`) is not supported.
@@ -1763,6 +1790,11 @@ rules **quiesce** instead of leaking into it. That is what keeps FAILSAFE an
 island: only `#in FAILSAFE` (and blocks that explicitly list it) run there. To
 run a global rule in a special state too, name that state with `#in`.
 
+A top-level `#local` is **not** a rule in this sense: it is a definition, and
+its formula holds in every state. A state machine's helpers are written once,
+at the top, and read the same in each of its states. It writes nothing but
+itself, so FAILSAFE stays an island all the same.
+
 **FAILSAFE is sticky.** It is the designated safe state, and once `State` holds
 it **no rule can leave it** — only a reset does. A rule that assigns something
 else is simply ignored, so a flaky guard cannot bounce the device back out of a
@@ -2127,6 +2159,41 @@ make rom PROG=examples/blink.csp TIER=min        # the smallest board tier
 ```
 `./csp` itself deliberately carries no program, so a listing off it is all RAM.
 For a real board the image has to be `rom.c`: `make rom-image PROG=…`.
+
+## A Simulated World (`--sim`)
+
+A program's inputs come from a world: a shaft and a car, a door and its limit
+switch. On the host that world can be a candyspeak program of its own, run
+beside the program in the same cycles:
+
+```
+csp --sim hiss.sim.csp hiss.csp
+```
+
+```
+// hiss.sim.csp -- the shaft: writes the controller's inputs, reads its outputs
+#timer SimT 200 = 1
+#variable Pos = 0
+SimT = 1 ? timeout(SimT)
+Pos = Pos + 10 ? timeout(SimT) && MotorUp && !Brake
+[i=0..5] FloorSens[i] = Pos == 100 * i
+```
+
+A simulation sees the program **only through its pins**. It writes the program's
+`#digital`/`#analog` inputs and reads its pins; it may read a `#constant` or a
+`#param`. Anything else of the program — a variable, a state, a timer — is an
+error, and so is writing one of its outputs. So the program cannot come to
+depend on its simulation, and a board, which has the real world, runs the
+program as it is. Its rules run in every state. It is never compiled into an
+image: `-C` with `--sim` is refused.
+
+An input written by the simulation in one cycle is read by the program in the
+next, as a pin sampled at the top of the cycle; an output the program writes is
+seen by the simulation the cycle after it is committed.
+
+candid runs `X.sim.csp` beside `X.csp` when there is one, and shows the inputs
+it writes as outputs — lamps and meters, not buttons. What is left to click is
+what a person would do: press a button, pull a switch.
 
 ## Simulated Time (`-F`)
 
