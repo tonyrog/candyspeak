@@ -127,6 +127,10 @@
 -define(IS_LOGIC(Op), (Op =:= '&&' orelse Op =:= '||')).
 -define(IS_BITS(Op), (Op =:= '&' orelse Op =:= '|' orelse Op =:= '^')).
 -define(U32, 4294967296).
+-define(IS_DECL(K), (K =:= variable orelse K =:= digital orelse K =:= analog
+		     orelse K =:= timer orelse K =:= local orelse K =:= buffer
+		     orelse K =:= param orelse K =:= constant orelse
+		     K =:= define)).
 
 %%% ------------------------------------------------------------------ entry
 
@@ -164,11 +168,13 @@ translate(In, Opts) ->
 %% `{reach, "candyspeak expr"}' in Opts is the question: it replaces any
 %% `#annotate varp reach' in the source.
 model(In, Opts) ->
-    case candyspeak:parse(In, [sources]) of
-	{ok, Ast0} ->
+    case parse_world(In, proplists:get_value(sim, Opts)) of
+	{ok, Ast00} ->
+	    Arrs = arrays_of(Ast00),
+	    Ast0 = scalar(Ast00, Arrs),
 	    case try {ok, expand(Ast0)} catch throw:E0 -> E0 end of
 		{ok, Ast} ->
-		    try collect(Ast, In, Opts) of
+		    try collect(Ast, In, [{arrays, Arrs} | Opts]) of
 			C ->
 			    {ok, #{text => emit(In, C, Opts),
 				   name => system_name(In),
@@ -186,12 +192,38 @@ model(In, Opts) ->
 							    <- maps:get(timers, C)],
 				   frames => frames(Ast, C),
 				   names => names(C),
-				   hidden => hidden(C)}}
+				   hidden => hidden(C),
+				   sim => proplists:get_value(sim, Opts)}}
 		    catch throw:{varp_annotate, _, _, _} = E -> {error, E}
 		    end;
 		{instances_not_modelled, _} = E -> {error, E}
 	    end;
 	Error -> Error
+    end.
+
+%%% THE WORLD. `{sim, File}': the simulation csp --sim runs beside the
+%%% program is the model of what is around it. Its rules run in every state,
+%%% in the same cycle as the program's, so they are rules like any other: an
+%%% input of the program a rule of the simulation writes is a state that
+%%% follows it, no longer free, and what the simulation reads of the program
+%%% are the program's values. What the simulation does not write stays free,
+%%% and its own inputs (a door someone blocks) are free too -- the world as
+%%% uncertain as it was written. A proof then holds IN THAT WORLD: the
+%%% simulation is an assumption, and the header says so.
+parse_world(In, undefined) -> candyspeak:parse(In, [sources]);
+parse_world(In, Sim) ->
+    case {candyspeak:parse(In, [sources]), candyspeak:parse(Sim, [sources])} of
+	{{ok, P}, {ok, S}} ->
+	    Mine = [N || X <- P, ?IS_DECL(element(1, X)),
+			 {'WORD', _, N} <- [element(3, X)]],
+	    case [N || X <- S, ?IS_DECL(element(1, X)),
+		       {'WORD', _, N} <- [element(3, X)], lists:member(N, Mine)] of
+		%% in every state, as csp runs them: not a loose rule of the program
+		[] -> {ok, P ++ [{source, 0, Sim}, {in, 0, always}] ++ S ++ [{'end', 0}]};
+		Both -> {error, {sim_declares, Both}}
+	    end;
+	{{ok, _}, Error} -> Error;
+	{Error, _} -> Error
     end.
 
 %% The names varp writes that are not the program's: `s1_Seen' for s1.Seen.
@@ -706,6 +738,54 @@ seen(X, Ms, Sig) ->
 %%% A main rule's `s1.X' becomes the name `s1.X', so after this the program is
 %%% flat and translates like any other. {scope, I} marks where an instance's
 %%% body is, for its State and its loose rules.
+%%% ARRAYS are one name per element, before anything else: `#digital U[5]'
+%%% declares U[0] .. U[4], and `U[2]' read or written at an index the
+%%% compiler can count is that one -- `[i=0..4]' has already made the index a
+%%% number. U alone is U[0], as it is to the runtime. An index only the run
+%%% knows is left alone, and its rule is not modelled.
+arrays_of(Ast) ->
+    maps:from_list([{A, list_to_integer(N)}
+		    || {K, _, {'WORD', _, A}, {array_size, _, {'INT', _, N}}, _, _, _}
+			   <- Ast, K =:= digital orelse K =:= analog orelse
+				       K =:= variable]).
+
+scalar(X, Arrs) when map_size(Arrs) =:= 0 -> X;
+scalar(Ast, Arrs) when is_list(Ast), Ast =/= [], not is_integer(hd(Ast)) ->
+    lists:append([scalar_item(X, Arrs) || X <- Ast]);
+scalar(E, Arrs) -> scalar_expr(E, Arrs).
+
+scalar_item({K, Ln, {'WORD', L2, A}, {array_size, _, {'INT', _, N}}, Res, Opts, X},
+	    _Arrs) when K =:= digital; K =:= analog; K =:= variable ->
+    [{K, Ln, {'WORD', L2, elem(A, I)}, scalar, Res, Opts, X}
+     || I <- lists:seq(0, list_to_integer(N) - 1)];
+scalar_item(X, Arrs) -> [scalar_expr(X, Arrs)].
+
+scalar_expr({field, L, {index, L2, {'WORD', L3, A}, Ix}} = F, Arrs)
+  when is_map_key(A, Arrs) ->
+    case const_ix(Ix) of
+	{ok, I} when I >= 0 -> {field, L, {'WORD', L3, elem(A, min(I, maps:get(A, Arrs) - 1))}};
+	_ -> setelement(3, F, {index, L2, {'WORD', L3, A}, scalar_expr(Ix, Arrs)})
+    end;
+scalar_expr({field, L, {'WORD', L2, A}}, Arrs) when is_map_key(A, Arrs) ->
+    {field, L, {'WORD', L2, elem(A, 0)}};
+scalar_expr(T, Arrs) when is_tuple(T) ->
+    list_to_tuple([scalar_expr(X, Arrs) || X <- tuple_to_list(T)]);
+scalar_expr(L, Arrs) when is_list(L), L =/= [], not is_integer(hd(L)) ->
+    [scalar_expr(X, Arrs) || X <- L];
+scalar_expr(X, _Arrs) -> X.
+
+elem(A, I) -> A ++ "[" ++ integer_to_list(I) ++ "]".
+
+%% An index the compiler can count: numbers and + - * of them.
+const_ix({'INT', _, S}) -> num_of(S);
+const_ix({'-', _, X}) -> case const_ix(X) of {ok, V} -> {ok, -V}; E -> E end;
+const_ix({Op, _, A, B}) when Op =:= '+'; Op =:= '-'; Op =:= '*' ->
+    case {const_ix(A), const_ix(B)} of
+	{{ok, X}, {ok, Y}} -> {ok, case Op of '+' -> X + Y; '-' -> X - Y; '*' -> X * Y end};
+	_ -> none
+    end;
+const_ix(_) -> none.
+
 expand(Ast) ->
     {Mods, Rest} = modules(Ast, #{}, []),
     {Out, _} =
@@ -746,11 +826,6 @@ outside({fld, L, {'WORD', _, I}, {'WORD', _, N}}) -> {'WORD', L, I ++ "." ++ N};
 outside(T) when is_tuple(T) -> list_to_tuple([outside(X) || X <- tuple_to_list(T)]);
 outside(L) when is_list(L), L =/= [], not is_integer(hd(L)) -> [outside(X) || X <- L];
 outside(X) -> X.
-
--define(IS_DECL(K), (K =:= variable orelse K =:= digital orelse K =:= analog
-		     orelse K =:= timer orelse K =:= local orelse K =:= buffer
-		     orelse K =:= param orelse K =:= constant orelse
-		     K =:= define)).
 
 %% Binds are read where the object is made, and arrive renamed for that.
 instance(Ln, I, Body, Binds, Mods) ->
@@ -1124,10 +1199,14 @@ collect(Ast, Top, Opts) ->
 	  consts => #{}, locals => #{}, lorder => [], bufs => #{}, props => [],
 	  timers => [], top => Top, file => Top, scope => "", insts => [],
 	  faults => [], fault_max => proplists:get_value(fault_max, Opts),
-	  params => proplists:get_value(params, Opts, free)},
-    finish(cycle_assumes(proplists:get_value(cycle_assumes, Opts, []),
-			 question(proplists:get_value(reach, Opts),
-				  lists:foldl(fun item/2, C, Ast)))).
+	  params => proplists:get_value(params, Opts, free),
+	  sim => proplists:get_value(sim, Opts)},
+    C1 = cycle_assumes(proplists:get_value(cycle_assumes, Opts, []),
+		       question(proplists:get_value(reach, Opts),
+				lists:foldl(fun item/2, C, Ast))),
+    Arrs = proplists:get_value(arrays, Opts, #{}),
+    finish(C1#{props := [P#{expr := scalar(E, Arrs)}
+			 || P = #{expr := E} <- maps:get(props, C1)]}).
 
 %% What is asked to hold in every cycle, beside the question: the solver's
 %% `assume' lines and the invariants it has proved. Cycles as a reach reads
@@ -2026,6 +2105,12 @@ rng0({'!', _, M}, C) ->
     both(rng(M, C), {ok, {0, 0}}, fun(_, _) -> {0, 1} end);
 rng0({'-', _, M}, C) ->
     both(rng(M, C), {ok, {0, 0}}, fun({Lo, Hi}, _) -> {-Hi, -Lo} end);
+%% ~X is -X - 1 in two's complement, the runtime's 32 bits, while X is signed
+rng0({'~', _, M}, C) ->
+    case rng(M, C) of
+	{ok, {Lo, Hi}} when Lo >= -(?U32 div 2), Hi < ?U32 div 2 -> {ok, {-Hi - 1, -Lo - 1}};
+	_ -> error
+    end;
 rng0({Op, _, L = {call, _, {'WORD', _, "progress"}, _}, R}, C) when ?IS_CMP(Op) ->
     case progress_cmp(L, R, C) of
 	{ok, _} -> {ok, {0, 1}};
@@ -2088,13 +2173,12 @@ rng0({'*', _, L, R}, C) ->
 %% varp's `%' takes unsigned operands only (a signed one is a function_clause
 %% in varp_arith:reminder), and C's sign rules would have to be spelled out --
 %% so both sides must be non-negative, and the divisor never zero.
+%% A signed one is made unsigned by hand, C's way: the sign is the dividend's
+%% (vmod/4), `Pos % 100' on a Pos that may be -20.
 rng0({'%', _, L, R}, C) ->
     case {rng(L, C), rng(R, C)} of
-	{{ok, {A, B}}, {ok, {X, Y}}} when A >= 0, X > 0 ->
-	    case vsigned(L, C) orelse vsigned(R, C) of
-		true  -> error;
-		false -> {ok, {0, min(B, Y - 1)}}
-	    end;
+	{{ok, {A, B}}, {ok, {X, Y}}} when X > 0, A >= -(?U32 div 2), B < ?U32 ->
+	    {ok, {max(min(A, 0), 1 - Y), max(0, min(B, Y - 1))}};
 	_ -> error
     end;
 %% Bitwise on 32 bit two's complement, as the runtime computes it. vbits/5
@@ -2116,6 +2200,16 @@ rng0({Op, _, L, R}, C) when Op =:= '<<'; Op =:= '>>' ->
 		'<<' when B < ?U32 -> {ok, {-(?U32 div 2), ?U32 div 2 - 1}};
 		'<<' -> error;
 		'>>' -> {ok, {A bsr K, B bsr K}}
+	    end;
+	%% By a variable that can only be a few amounts, `1 << Floor' on a
+	%% Floor:3: one shift by a constant per amount (vnum/2), so it is
+	%% translated when every one of them is.
+	{{ok, {A, B}}, {ok, {K0, K1}}} when A >= 0, K0 >= 0, K1 =< 31,
+					    K1 - K0 < 32 ->
+	    case Op of
+		'<<' when (B bsl K1) < 1 bsl 31 -> {ok, {A bsl K0, B bsl K1}};
+		'<<' -> error;
+		'>>' -> {ok, {A bsr K1, B bsr K0}}
 	    end;
 	_ -> error
     end;
@@ -2453,7 +2547,8 @@ tmac(Kind, T, C) ->
 %% varp keywords are not available as a system name, and examples/state.csp is
 %% exactly that case -- `system state {' does not parse.
 varp_name(S) ->
-    Clean = [case C of $- -> $_; $. -> $_; _ -> C end || C <- S],
+    Clean = [case C of $- -> $_; $. -> $_; $[ -> $_; _ -> C end
+	     || C <- S, C =/= $]],
     case lists:member(Clean, keywords()) of
 	true  -> "m_" ++ Clean;
 	false -> Clean
@@ -2483,7 +2578,14 @@ header(In, C) ->
      "//\n"
      "// must answer `% 1'.\n//\n",
      free_note(C),
+     world_note(C),
      "// States: ", state_note(C), "\n"].
+
+world_note(#{sim := undefined}) -> "";
+world_note(#{sim := Sim}) ->
+    ["// WORLD: ", filename:basename(Sim), " runs beside the program, and the inputs\n"
+     "// it writes follow it. A proof holds in THAT world: the simulation is an\n"
+     "// assumption. Prove safety without it; progress may need it.\n"].
 
 free_note(C) ->
     case maps:get(free, C) of
@@ -3174,10 +3276,36 @@ vnum({field, _, {part, _, {'WORD', _, T}, {'WORD', _, "period"}}}, C) ->
 vnum({call, _, {'WORD', _, "elapsed"}, [{field, _, {'WORD', _, T}}]}, C) ->
     tmac("elapsed", T, C);
 vnum({'-', _, M}, C) -> ["-", paren(vexpr(M, C, num))];
+vnum({'~', _, M}, C) -> ["(-", paren(vexpr(M, C, num)), " - 1)"];
 vnum({Op, _, L, R}, C) when ?IS_BITS(Op) ->
     vbits(Op, L, R, C);
 vnum({Op, _, L, R}, C) when Op =:= '<<'; Op =:= '>>' ->  % see rng/2
-    {ok, {K, K}} = rng(R, C),
+    case rng(R, C) of
+	{ok, {K, K}} -> vshift(Op, L, K, C);
+	{ok, {K0, K1}} ->
+	    Amt = paren(vexpr(R, C, num)),
+	    lists:foldr(fun(K, Else) ->
+				["(", Amt, " == ", integer_to_list(K), " ? ",
+				 vshift(Op, L, K, C), " : ", Else, ")"]
+			end, vshift(Op, L, K1, C), lists:seq(K0, K1 - 1))
+    end;
+vnum({'%', _, L, R}, C) ->
+    case vsigned(L, C) orelse vsigned(R, C) of
+	false -> [paren(vexpr(L, C, num)), op('%'), paren(vexpr(R, C, num))];
+	true ->
+	    Lt = paren(vexpr(L, C, num)),
+	    Rt = ["wrap(", vexpr(R, C, num), ", 32/unsigned)"],
+	    ["(", Lt, " >= 0 ? (wrap(", Lt, ", 32/unsigned) % ", Rt,
+	     ") : -(wrap(-", Lt, ", 32/unsigned) % ", Rt, "))"]
+    end;
+vnum(E = {Op, _, L, R}, C) ->
+    case is_flt(E, C) of
+	true -> [paren(fx(L, C)), op(Op), paren(fx(R, C))];
+	false -> [paren(vexpr(L, C, num)), op(Op), paren(vexpr(R, C, num))]
+    end.
+
+%% A shift by the constant K.
+vshift(Op, L, K, C) ->
     {ok, {_, B}} = rng(L, C),
     case Op =:= '<<' andalso (B bsl K) >= 1 bsl 31 of
 	false -> paren([paren(vexpr(L, C, num)), op(Op), integer_to_list(K)]);
@@ -3190,11 +3318,6 @@ vnum({Op, _, L, R}, C) when Op =:= '<<'; Op =:= '>>' ->  % see rng/2
 		false -> ["((", T, ") >= 2147483648 ? (", T, ") - 4294967296 : (",
 			  T, "))"]
 	    end
-    end;
-vnum(E = {Op, _, L, R}, C) ->
-    case is_flt(E, C) of
-	true -> [paren(fx(L, C)), op(Op), paren(fx(R, C))];
-	false -> [paren(vexpr(L, C, num)), op(Op), paren(vexpr(R, C, num))]
     end.
 
 byte_name(B, K) -> varp_name(B ++ "_b" ++ integer_to_list(K)).
