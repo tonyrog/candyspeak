@@ -55,9 +55,10 @@
 %%%     once per instance as `s1.X', its own State, the instance line's
 %%%     bindings as the runtime makes them.
 %%%
-%%%     Part writes other than `T.period = X' (see timers/1), arrays, `/', a
-%%%     shift by a variable or of a value that may be negative, and the
-%%%     arithmetic functions are not translated. A variable written by any such rule is emitted as `input'
+%%%     Part writes other than `T.period = X' (see timers/1), an array at an
+%%%     index only the run knows (scalar/2), `/', a shift by a variable that
+%%%     can be more than 32 amounts or of a value that may be negative, and
+%%%     the arithmetic functions are not translated. A variable written by any such rule is emitted as `input'
 %%%     instead of `state': FREE. That is deliberately conservative -- the model
 %%%     then has MORE behaviour than the program, so a proof still holds, while a
 %%%     counterexample may be spurious and has to be read against the source.

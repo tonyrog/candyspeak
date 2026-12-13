@@ -2176,7 +2176,9 @@ csp --sim hiss.sim.csp hiss.csp
 #variable Pos = 0
 SimT = 1 ? timeout(SimT)
 Pos = Pos + 10 ? timeout(SimT) && MotorUp && !Brake
-[i=0..5] FloorSens[i] = Pos == 100 * i
+// a sensor sees a zone, not a point: the program hears it a cycle late and
+// stops the motor the cycle after, so the car goes one step more
+[i=0..5] FloorSens[i] = Pos >= 100 * i - 5 && Pos <= 100 * i + 5
 ```
 
 A simulation sees the program **only through its pins**. It writes the program's
@@ -2194,6 +2196,29 @@ seen by the simulation the cycle after it is committed.
 candid runs `X.sim.csp` beside `X.csp` when there is one, and shows the inputs
 it writes as outputs — lamps and meters, not buttons. What is left to click is
 what a person would do: press a button, pull a switch.
+
+### Proving in a world
+
+The simulation is also a model of the world for varp. Translated together
+(`candyspeak_varp:model(File, [{sim, Sim}])`, or the solver pane in candid while
+a simulation is loaded and on), the inputs it writes are no longer free: they
+follow it. What it does not write — the buttons, a door someone blocks — stays
+free in every cycle, as uncertain as the world was written.
+
+```
+#annotate varp invariant "!DoorOpenCmd || FloorBits != 0"
+```
+
+Without the simulation varp breaks this in four cycles: the doors start to open
+at a floor, and the next sample of the floor sensor is 0 — a free input may do
+that. With the shaft as the world the sensor cannot drop while the car stands
+still, and no run breaks it. Such an answer holds **in that world**; candid's
+solver pane says which (`-- in hiss.sim.csp`).
+
+Prove safety without a simulation: it must hold whatever the inputs do. Use one
+for what depends on the world — that the car arrives, that a door opens only at
+a floor. A safety property that holds only in a simulation is a finding of its
+own: the program trusts its world.
 
 ## Simulated Time (`-F`)
 
