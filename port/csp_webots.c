@@ -229,6 +229,10 @@ int stack_used(void)
 
 int csp_print_char(char c)
 {
+    // The console tap, first and non-consuming, as port/csp_linux.c has it:
+    // what the interpreter prints goes to the `repl' buffer too, so a route
+    // carries it -- pilot's Rp to Net, its shell on `tcp 3333'.
+    csp_repl_tap(c);
     if (file_output) {
 	fputc(c, (FILE*)file_output);
 	return 1;

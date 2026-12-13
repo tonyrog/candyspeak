@@ -87,6 +87,9 @@ len                : {token,{'len', TokenLine}}.
 _{N}+		   : {error,"no token starts with '_'"}.
 _		   : {token,{'hole',TokenLine}}.
 {L}{N}*		   : {token,{'WORD',TokenLine,TokenChars}}.
+%% `$3': a #local /list names by its number -- a local's name is not in the
+%% image, and a program read off a node must parse (csp_compile.c the same).
+\$[0-9]+	   : {token,{'WORD',TokenLine,TokenChars}}.
 0[xX]{H}+          : {token,{'INT',TokenLine,TokenChars}}.
 {D}+               : {token,{'INT',TokenLine,TokenChars}}.
 {D}+\.{D}+\.{D}+\.{D}+ : {token,{'INT',TokenLine,TokenChars}}.

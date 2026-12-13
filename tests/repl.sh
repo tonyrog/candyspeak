@@ -492,7 +492,7 @@ fw() {  # fw <out> <csp>   -- a host firmware carrying that program as its ROM
 	port/csp_linux.c src/csp_rt.c src/csp_crc.c src/csp_line.c \
 	src/csp_repl.c src/csp_compile.c src/csp_tok.c port/csp_dump.c \
 	src/csp_eeprom.c src/csp_parse.c src/csp_print.c src/csp_expr.c src/csp_fixpoint.c src/csp_words.c src/csp_mcsp.c gen/csp_strings.c \
-	src/csp_transport.c src/csp_sms.c src/csp_console.c src/csp_states.c src/csp_flash.c port/csp_devices.c port/csp_socketcan.c port/csp_udp.c port/csp_flash_host.c \
+	src/csp_transport.c src/csp_sms.c src/csp_console.c src/csp_states.c src/csp_flash.c port/csp_devices.c port/csp_socketcan.c port/csp_udp.c port/csp_tcp.c port/csp_flash_host.c \
 	"$2.rom.c" -o "$1" >/dev/null 2>&1
 }
 if fw "$D/fw_a" "$D/fpa.csp" && fw "$D/fw_b" "$D/fpb.csp"; then
@@ -544,7 +544,7 @@ if fw "$D/fw_a" "$D/fpa.csp" && fw "$D/fw_b" "$D/fpb.csp"; then
 	    port/csp_linux.c src/csp_rt.c src/csp_crc.c src/csp_line.c \
 	    src/csp_repl.c src/csp_compile.c src/csp_tok.c port/csp_dump.c \
 	    src/csp_eeprom.c src/csp_parse.c src/csp_print.c src/csp_expr.c src/csp_fixpoint.c src/csp_words.c src/csp_mcsp.c gen/csp_strings.c \
-	    src/csp_transport.c src/csp_sms.c src/csp_console.c src/csp_states.c src/csp_flash.c port/csp_devices.c port/csp_socketcan.c port/csp_udp.c port/csp_flash_host.c \
+	    src/csp_transport.c src/csp_sms.c src/csp_console.c src/csp_states.c src/csp_flash.c port/csp_devices.c port/csp_socketcan.c port/csp_udp.c port/csp_tcp.c port/csp_flash_host.c \
 	    "$2" "$3" -o "$1" >/dev/null 2>&1
     }
     if fw2 "$D/fw2a" "$D/i1.rom.c" "$D/i2.rom.c" &&
@@ -634,7 +634,7 @@ if ./csp -n -C -O "$D/eo_rom.c" "$D/eo.csp" >/dev/null 2>&1 &&
        port/csp_linux.c src/csp_rt.c src/csp_crc.c src/csp_line.c src/csp_repl.c \
        src/csp_compile.c src/csp_tok.c port/csp_dump.c src/csp_eeprom.c \
        src/csp_parse.c src/csp_print.c src/csp_expr.c src/csp_fixpoint.c src/csp_words.c src/csp_mcsp.c gen/csp_strings.c src/csp_transport.c src/csp_sms.c src/csp_console.c src/csp_states.c src/csp_flash.c \
-       port/csp_devices.c port/csp_socketcan.c port/csp_udp.c port/csp_flash_host.c \
+       port/csp_devices.c port/csp_socketcan.c port/csp_udp.c port/csp_tcp.c port/csp_flash_host.c \
        "$D/eo_rom.c" -o "$D/csp_exec" \
        >/dev/null 2>&1; then
     # Last two matches, not the last LINE -- see the note on the string case
@@ -717,10 +717,10 @@ fi
 
 echo "over-long line:"
 { printf '#variable a = 0\n#variable b = 0\na = b'; \
-  for i in $(seq 1 80); do printf ' + b'; done; printf '\n'; } > "$D/toks.csp"
+  for i in $(seq 1 125); do printf '+b'; done; printf '\n'; } > "$D/toks.csp"
 got=$(./csp -n "$D/toks.csp" 2>&1 | sed 's|.*toks.csp:||')
 ck "an over-long line reports instead of crashing" \
-   "3 line too complex -- more than 64 tokens; split it" "$got"
+   "3 line too complex -- more than 240 tokens; split it" "$got"
 
 echo "line editor:"
 if gcc -Iinclude -Igen -Isrc -O2 -o "$D/line_edit" tests/line_edit.c src/csp_line.c \
@@ -757,7 +757,7 @@ echo "flash guard:"
 # written yet -- so the guard lives in csp_flash_put and this proves nothing
 # routes around it. Removing the guard fails four of these and nothing else.
 if gcc -Iinclude -Igen -Isrc -O2 -o "$D/flash_guard" tests/flash_guard.c \
-       src/csp_transport.c src/csp_console.c src/csp_states.c src/csp_flash.c src/csp_crc.c port/csp_devices.c port/csp_socketcan.c port/csp_udp.c port/csp_flash_host.c \
+       src/csp_transport.c src/csp_console.c src/csp_states.c src/csp_flash.c src/csp_crc.c port/csp_devices.c port/csp_socketcan.c port/csp_udp.c port/csp_tcp.c port/csp_flash_host.c \
        gen/csp_strings.c >/dev/null 2>&1; then
     got=$(cd "$(dirname "$0")/.." && "$D/flash_guard" | tail -1)
     ck "runtime and the last failsafe are refused" "ok, refused" "$got"
@@ -767,7 +767,7 @@ fi
 
 echo "flash geometry:"
 if gcc -Iinclude -Igen -Isrc -O2 -o "$D/flash_geom" tests/flash_geom.c \
-       src/csp_transport.c src/csp_console.c src/csp_states.c src/csp_flash.c src/csp_crc.c port/csp_devices.c port/csp_socketcan.c port/csp_udp.c port/csp_flash_host.c \
+       src/csp_transport.c src/csp_console.c src/csp_states.c src/csp_flash.c src/csp_crc.c port/csp_devices.c port/csp_socketcan.c port/csp_udp.c port/csp_tcp.c port/csp_flash_host.c \
        gen/csp_strings.c \
        >/dev/null 2>&1; then
     got=$(cd "$(dirname "$0")/.." && "$D/flash_geom" | tail -1)
@@ -1418,7 +1418,7 @@ if gcc -g -Wall -Iinclude -Igen -Isrc -Itests/lpcstub -Ichips/nxp/drivers/212x -
        port/csp_lpcopen.c src/csp_rt.c src/csp_crc.c src/csp_line.c src/csp_compile.c \
        src/csp_parse.c src/csp_tok.c src/csp_print.c src/csp_expr.c src/csp_fixpoint.c src/csp_words.c src/csp_mcsp.c src/csp_repl.c \
        port/csp_dump.c src/csp_eeprom.c gen/csp_strings.c gen/rom_empty.c \
-       src/csp_transport.c src/csp_sms.c src/csp_console.c src/csp_states.c src/csp_flash.c chips/nxp/drivers/212x/flash_212x.c port/csp_devices.c port/csp_socketcan.c port/csp_udp.c \
+       src/csp_transport.c src/csp_sms.c src/csp_console.c src/csp_states.c src/csp_flash.c chips/nxp/drivers/212x/flash_212x.c port/csp_devices.c port/csp_socketcan.c port/csp_udp.c port/csp_tcp.c \
        chips/nxp/drivers/common/csp_chip_lpc.c port/csp_io.c src/csp_lib.c \
        tests/lpcstub/stub.c >/dev/null 2>&1; then
     ck "the LPC port builds and links against the core" "0" "0"
@@ -2091,7 +2091,7 @@ ubuild() {
 	src/csp_compile.c src/csp_tok.c port/csp_dump.c src/csp_eeprom.c \
 	src/csp_parse.c src/csp_print.c src/csp_expr.c src/csp_fixpoint.c src/csp_words.c src/csp_mcsp.c gen/csp_strings.c src/csp_transport.c src/csp_sms.c \
 	src/csp_console.c src/csp_states.c \
-	src/csp_flash.c port/csp_devices.c port/csp_socketcan.c port/csp_udp.c port/csp_flash_host.c \
+	src/csp_flash.c port/csp_devices.c port/csp_socketcan.c port/csp_udp.c port/csp_tcp.c port/csp_flash_host.c \
 	"$2.rom.c" -o "$1" >/dev/null 2>&1
 }
 if ubuild "$D/utx" "$D/utx.csp" && ubuild "$D/urx" "$D/urx.csp"; then

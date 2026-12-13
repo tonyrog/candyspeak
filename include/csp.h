@@ -3597,11 +3597,16 @@ extern int  csp_io_active(csp_rt_t* st);
 #ifndef CSP_UDP_MAXSOCK
 #define CSP_UDP_MAXSOCK 4
 #endif
+#ifndef CSP_TCP_MAXSOCK
+#define CSP_TCP_MAXSOCK 4
+#endif
 
 // Enumerated in open order, -1 past the end: a port is bound on FIRST USE, so a
 // set collected once at start would be empty. A main loop that waits on
 // descriptors walks this every time round.
 extern int csp_udp_pollfd(int slot);
+// The same for TCP's listening sockets and connections (port/csp_tcp.c).
+extern int csp_tcp_pollfd(int slot);
 
 extern int csp_udp_open(csp_rt_t* st, uint16_t port);
 // Same, but the port is a BUS: several nodes bind it and each gets a copy of

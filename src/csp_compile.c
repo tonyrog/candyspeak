@@ -1174,6 +1174,18 @@ next:
 		SYM(op_table_tok(i), name, len);
 	    SYM(WORD, name, len);
 	}
+	// `$3': a #local with no name of its own. A local's name is not kept
+	// in the image, so /list says it by its number. The same word the
+	// Erlang scanner takes, so a program read off a node parses (candid).
+	else if ((c == '$') && ISDIGIT(*str)) {
+	    char *name = str-1;
+	    int len = 1;
+	    while (ISDIGIT(*str)) {
+		str++;
+		len++;
+	    }
+	    SYM(WORD, name, len);
+	}
 	// A bare `_' is a hole: a half-written program saved as it is (caned).
 	// It parses on the host, and nothing compiles it.
 	else if ((c == '_') && !ISALPHA(*str) && !ISDIGIT(*str) && (*str != '_'))
