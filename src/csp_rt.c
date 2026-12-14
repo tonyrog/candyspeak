@@ -21,6 +21,9 @@
 #include <stdio.h>
 extern int debug;
 #endif
+#ifdef CSP_FAULTS
+#include <stdio.h>       // snprintf: a fault's word, host only
+#endif
 
 #define CAT_HELPER2(x,y) x ## y
 #define CAT2(x,y) CAT_HELPER2(x,y)
@@ -463,6 +466,8 @@ static rostring_t  const err_tab[] RODATA = {
     [ERR_FOR_CONST] =              ros_err_for_const,
     [ERR_SIM_NAME] =               ros_err_sim_name,
     [ERR_SIM_WRITE] =              ros_err_sim_write,
+    [ERR_SIM_ONLY] =               ros_err_sim_only,
+    [ERR_FAULT_MODE] =             ros_err_fault_mode,
 };
 
 // err_tab is a designated-initialiser array, so ANY code without a row in it
@@ -1033,6 +1038,280 @@ static value_t fn_latch(csp_rt_t* st,uint16_t type,value_t* args, uint8_t nargs)
     return ret;
 }
 
+#ifdef CSP_FAULTS
+/* ---------------------------------------------------------------- faults
+ *
+ * A LAYER BETWEEN THE WORLD AND THE PROGRAM, on a host only. An input with a
+ * fault has two values, as in varp: X.true, what the world wrote -- a --sim's
+ * rule, a `>' from the panel, a -F row -- and X, what the program reads:
+ * X.true through the faults switched on. Without one X is X.true and none of
+ * this runs.
+ *
+ * It sits in the commit: what the world wrote to X this cycle (dirty) is
+ * taken as X.true before the values are copied over (csp_fault_pre), and X is
+ * put back as the faults make it after (csp_fault_post) -- in both halves, so
+ * the program reads it from the next cycle on and the dump shows what the
+ * program sees.
+ *
+ * Switched on by set_fault(X, mode [, n]) in a simulation -- under a guard:
+ * a fault on a condition -- or /fault X mode [n] at the console; off by
+ * clear_fault(X [, mode]) and /fault X off. The modes are varp's:
+ *
+ *   stuck0 stuck1 stuck=n    X is 0, 1, n
+ *   invert                   !X.true
+ *   offset=n                 X.true + n
+ *   frozen                   X as it was when the fault came on
+ *   delay=n                  X.true n cycles late (1..16), as if it had
+ *                            always been what it was when it came on
+ *   noise                    anything, again every cycle
+ *
+ * and in varp's order: delay, invert, offset change X.true in turn; frozen,
+ * stuck, stuck1, stuck0, noise replace it, the last of them winning.
+ */
+#define CSP_MAX_FAULTS   16
+#define FAULT_DELAY_MAX  16
+
+typedef struct {
+    index_t  ix;                        // the input; BAD_INDEX: a free entry
+    uint16_t modes;                     // 1 << mode, every mode on
+    ivalue_t truev;                     // X.true
+    ivalue_t was;                       // X before the commit
+    ivalue_t frozen;
+    ivalue_t stuck;
+    ivalue_t offset;
+    uint8_t  delay;
+    ivalue_t ring[FAULT_DELAY_MAX];
+} csp_fault_t;
+
+static csp_fault_t fault_tab[CSP_MAX_FAULTS];
+static int fault_n;                     // entries in use at most
+int csp_fault_dirty;
+int csp_fault_gen;
+
+static const char* const fault_names[FAULT_NMODES] = {
+    "", "stuck0", "stuck1", "stuck", "invert", "offset", "frozen", "delay", "noise"
+};
+
+int csp_fault_mode(const char* s, int len)
+{
+    int m;
+    for (m = 1; m < FAULT_NMODES; m++)
+	if (((int)strlen(fault_names[m]) == len) && (memcmp(fault_names[m], s, len) == 0))
+	    return m;
+    return FAULT_NONE;
+}
+
+const char* csp_fault_name(int mode)
+{
+    return ((mode > 0) && (mode < FAULT_NMODES)) ? fault_names[mode] : "";
+}
+
+static ivalue_t fault_get(csp_rt_t* st, index_t ix, dio_t dir)
+{
+    value_t v;
+    csp_dio_get(st, ix, &v, dir);
+    return v.i;
+}
+
+static void fault_put(csp_rt_t* st, index_t ix, ivalue_t x)
+{
+    value_t v;
+    v.i = x;
+    csp_dio_set(st, ix, v, DIN);
+    csp_dio_set(st, ix, v, DOUT);
+}
+
+static csp_fault_t* fault_of(index_t ix)
+{
+    int i;
+    for (i = 0; i < fault_n; i++)
+	if (fault_tab[i].ix == ix)
+	    return &fault_tab[i];
+    return NULL;
+}
+
+// A program's input, a #digital or #analog it reads: what a fault breaks.
+static int fault_input(csp_rt_t* st, index_t ix)
+{
+    int t = decl(st, INDEX(ix), type);
+    return ((t == DECL_DIGITAL) || (t == DECL_ANALOG)) &&
+	(decl(st, INDEX(ix), dir) & DIR_IN);
+}
+
+int csp_fault_set(csp_rt_t* st, index_t ix0, int mode, ivalue_t arg)
+{
+    index_t ix = MAKE_INDEX(GLOBAL, INDEX(ix0));
+    csp_fault_t* f;
+    uint16_t bit;
+    int i;
+
+    if ((mode <= FAULT_NONE) || (mode >= FAULT_NMODES) || !fault_input(st, ix))
+	return -1;
+    bit = (uint16_t)(1u << mode);
+    if ((f = fault_of(ix)) == NULL) {
+	for (i = 0; (i < fault_n) && (fault_tab[i].ix != BAD_INDEX); i++)
+	    ;
+	if (i == CSP_MAX_FAULTS)
+	    return -1;
+	if (i == fault_n)
+	    fault_n++;
+	f = &fault_tab[i];
+	memset(f, 0, sizeof(*f));
+	f->ix = ix;
+	f->truev = fault_get(st, ix, DIN);  // no fault yet: X is X.true
+    }
+    switch (mode) {
+    case FAULT_STUCK:  f->stuck = arg; break;
+    case FAULT_OFFSET: f->offset = arg; break;
+    case FAULT_FROZEN:
+	if (!(f->modes & bit))
+	    f->frozen = fault_get(st, ix, DIN);
+	break;
+    case FAULT_DELAY: {
+	int n = (arg < 1) ? 1 : (arg > FAULT_DELAY_MAX) ? FAULT_DELAY_MAX : (int)arg;
+	if (!(f->modes & bit) || (f->delay != n)) {
+	    f->delay = (uint8_t)n;
+	    for (i = 0; i < n; i++)
+		f->ring[i] = f->truev;
+	}
+	break;
+    }
+    default: break;
+    }
+    if (!(f->modes & bit))
+	csp_fault_gen++;
+    f->modes |= bit;
+    return 0;
+}
+
+// mode FAULT_NONE: every fault of X. The world's value comes back at the
+// next commit.
+int csp_fault_clear(csp_rt_t* st, index_t ix0, int mode)
+{
+    csp_fault_t* f = fault_of(MAKE_INDEX(GLOBAL, INDEX(ix0)));
+    uint16_t bits = (mode == FAULT_NONE) ? 0xffffu : (uint16_t)(1u << mode);
+    (void)st;
+    if (f == NULL)
+	return 0;
+    if (f->modes & bits)
+	csp_fault_gen++;
+    f->modes &= (uint16_t)~bits;
+    return 0;
+}
+
+// The i:th entry in use, for /fault and the dump: 0 past the last.
+int csp_fault_at(int i, index_t* ix, uint16_t* modes, ivalue_t* truev)
+{
+    int k, n = 0;
+    for (k = 0; k < fault_n; k++) {
+	if ((fault_tab[k].ix == BAD_INDEX) || (fault_tab[k].modes == 0))
+	    continue;
+	if (n++ == i) {
+	    *ix = fault_tab[k].ix;
+	    *modes = fault_tab[k].modes;
+	    *truev = fault_tab[k].truev;
+	    return 1;
+	}
+    }
+    return 0;
+}
+
+// A mode as it is written, with its number: "stuck=5", "delay=3", "invert".
+int csp_fault_word(index_t ix, int mode, char* buf, int size)
+{
+    csp_fault_t* f = fault_of(ix);
+    long n;
+    switch (mode) {
+    case FAULT_STUCK:  n = f ? (long)f->stuck : 0; break;
+    case FAULT_OFFSET: n = f ? (long)f->offset : 0; break;
+    case FAULT_DELAY:  n = f ? (long)f->delay : 0; break;
+    default:
+	return snprintf(buf, size, "%s", csp_fault_name(mode));
+    }
+    return snprintf(buf, size, "%s=%ld", csp_fault_name(mode), n);
+}
+
+// Before the commit: what the world wrote this cycle is X.true.
+void csp_fault_pre(csp_rt_t* st)
+{
+    int i;
+    for (i = 0; i < fault_n; i++) {
+	csp_fault_t* f = &fault_tab[i];
+	if (f->ix == BAD_INDEX)
+	    continue;
+	f->was = fault_get(st, f->ix, DIN);
+	if (bitset_tst(st->dset, st_index(st, f->ix)))
+	    f->truev = fault_get(st, f->ix, DOUT);
+    }
+}
+
+#define FON(f, m) ((f)->modes & (1u << (m)))
+
+// After it: X as the faults make it; a fault gone, the world's.
+void csp_fault_post(csp_rt_t* st)
+{
+    int i;
+    for (i = 0; i < fault_n; i++) {
+	csp_fault_t* f = &fault_tab[i];
+	ivalue_t v;
+	int dig;
+
+	if (f->ix == BAD_INDEX)
+	    continue;
+	if (f->modes == 0) {
+	    if (f->was != f->truev)
+		csp_fault_dirty = 1;
+	    fault_put(st, f->ix, f->truev);
+	    f->ix = BAD_INDEX;
+	    continue;
+	}
+	dig = (decl(st, INDEX(f->ix), type) == DECL_DIGITAL);
+	v = f->truev;
+	if (FON(f, FAULT_DELAY)) {
+	    int n = f->delay;
+	    v = f->ring[n - 1];
+	    memmove(&f->ring[1], &f->ring[0], (size_t)(n - 1) * sizeof(ivalue_t));
+	    f->ring[0] = f->truev;
+	}
+	if (FON(f, FAULT_INVERT))
+	    v = dig ? !v : v;
+	if (FON(f, FAULT_OFFSET))
+	    v = v + f->offset;
+	if (FON(f, FAULT_FROZEN)) v = f->frozen;
+	if (FON(f, FAULT_STUCK))  v = f->stuck;
+	if (FON(f, FAULT_STUCK1)) v = 1;
+	if (FON(f, FAULT_STUCK0)) v = 0;
+	if (FON(f, FAULT_NOISE))  v = dig ? (rand() & 1) : (rand() & 0x3ff);
+	if (dig)
+	    v = BOOL(v);
+	else if (v < 0)
+	    v = 0;
+	if (f->was != v)
+	    csp_fault_dirty = 1;
+	fault_put(st, f->ix, v);
+    }
+    while ((fault_n > 0) && (fault_tab[fault_n - 1].ix == BAD_INDEX))
+	fault_n--;
+}
+
+static value_t fn_set_fault(csp_rt_t* st, uint16_t type, value_t* args, uint8_t nargs)
+{
+    value_t ret;
+    (void)type;
+    ret.i = (csp_fault_set(st, args[0].u, (int)args[1].i,
+			   (nargs > 2) ? args[2].i : 0) == 0);
+    return ret;
+}
+
+static value_t fn_clear_fault(csp_rt_t* st, uint16_t type, value_t* args, uint8_t nargs)
+{
+    value_t ret;
+    (void)type;
+    ret.i = (csp_fault_clear(st, args[0].u, (nargs > 1) ? (int)args[1].i : FAULT_NONE) == 0);
+    return ret;
+}
+#endif /* CSP_FAULTS */
+
 
 #define CSP_FUNC_ENT(str, a, p, rt, args, f)	\
     {.name=(str),.namelen=sizeof((str))-1,.arity=(a),			\
@@ -1082,6 +1361,14 @@ const csp_func_t csp_builtin_funcs[] RODATA = {
     CSP_FUNC_ENT(s_tick,    0, 0, V_INTEGER, MAKE_TYPE0(),       fn_tick),
     CSP_FUNC_ENT(s_cycle,   0, 0, V_INTEGER, MAKE_TYPE0(),       fn_cycle),
     CSP_FUNC_ENT(s_latch,   1, 0, V_INTEGER, MAKE_TYPE1(V_INTEGER), fn_latch),
+#ifdef CSP_FAULTS
+    // a --sim's only (csp_compile.c fault_words): after every other, so a
+    // board's table, which has none of them, numbers the rest the same
+    CSP_FUNC_ENT(s_set_fault,   2, 0, V_INTEGER, MAKE_TYPE2(V_INDEX,V_INTEGER), fn_set_fault),
+    CSP_FUNC_ENT(s_set_fault,   3, 0, V_INTEGER, MAKE_TYPE3(V_INDEX,V_INTEGER,V_INTEGER), fn_set_fault),
+    CSP_FUNC_ENT(s_clear_fault, 1, 0, V_INTEGER, MAKE_TYPE1(V_INDEX), fn_clear_fault),
+    CSP_FUNC_ENT(s_clear_fault, 2, 0, V_INTEGER, MAKE_TYPE2(V_INDEX,V_INTEGER), fn_clear_fault),
+#endif
 };
 
 // RODATA like the table it counts. It is a compile-time constant that spent its
@@ -2077,10 +2364,16 @@ void csp_undo(csp_rt_t* st)
 void csp_commit_values(csp_rt_t* st)
 {
     eset_clear(st);             // an edge lives one cycle
+#ifdef CSP_FAULTS
+    csp_fault_pre(st);          // what the world wrote: X.true
+#endif
     if (st->es.anyd)
 	heap_dset_copy(st, DIN, DOUT);
     memset(st->dset, 0, BITSET_GROUPS(st->view_cap) * sizeof(set_group_t));
     st->es.anyd = CSP_FALSE;
+#ifdef CSP_FAULTS
+    csp_fault_post(st);         // what the program reads: X
+#endif
 }
 
 // The end of a cycle: commit the values, and move every transport's arrival

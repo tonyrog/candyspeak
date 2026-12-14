@@ -1,0 +1,9 @@
+// The door to sim_fault.csp: sim_door's door, and a switch that sticks at 0
+// when the door is at 3 and comes back at cycle 14.
+#variable Pos = 0
+#variable K = 0
+K = K + 1
+Pos = Pos + 1 ? Motor && Pos < 5
+Open = Pos >= 5
+set_fault(Open, stuck0) ? Pos == 3
+clear_fault(Open) ? K == 14

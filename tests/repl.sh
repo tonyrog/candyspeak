@@ -2658,6 +2658,46 @@ got=$(( printf '/pause\n/reset\n/clock 0\n/step\n/resume\n'; sleep 1.2
 	printf '> X\n/quit\n' ) |
 	  ./csp -i --no-eeprom "$D/clock.csp" 2>&1 | grep -E '^[0-9]+$' | tail -1)
 ck "/resume lets it go again" "2" "$got"
+# The panel ticks a paused csp, and its pause holds the clock: /clock, then
+# /clock run when it ticks again. A second held is no time to the timer, and
+# what passes after the run counts again -- still paused, stepping.
+clock_run() {   # $1 = sleep after /clock run, before the last step
+    ( printf '/pause\n/reset\n/clock 0\n/step\n/clock run\n/clock\n'; sleep 1.2
+      printf '/clock run\n'; sleep "$1"; printf '/step\n> X\n/quit\n' ) |
+	./csp -i --no-eeprom "$D/clock.csp" 2>&1 | grep -E '^[0-9]+$' | tail -1
+}
+ck "a held second is no time: the 500 ms timer has not run out" "0" "$(clock_run 0.1)"
+ck "/clock run counts again, without leaving the pause" "1" "$(clock_run 0.7)"
+
+# --- /fault: a broken input -------------------------------------------------
+#
+# The world writes X.true -- here a `>' from the console, as the panel does --
+# and the program reads X through the faults on. stuck1 holds the switch at 1
+# whatever the world says; off gives the world's value back at the next commit.
+echo "fault:"
+cat > "$D/fault.csp" <<'CSPEOF'
+#digital Sw in 1
+#analog Lvl in 2
+#variable S = 0
+#variable L = 0
+S = Sw
+L = Lvl
+CSPEOF
+fault_run() {
+    printf '/pause\n%b/quit\n' "$1" |
+	timeout 10 ./csp -i -c 0 --no-eeprom "$D/fault.csp" 2>&1 |
+	grep -v '^> ' | grep -v '^$' | tail -n "$2"
+}
+ck "/fault with none on" "no faults" "$(fault_run '/fault\n' 1)"
+ck "stuck1: the program reads 1, the world wrote 0" "1" \
+   "$(fault_run '> Sw = 0\n/fault Sw stuck1\n/commit\n/step\n> S\n' 1)"
+ck "off: the world's value at the next commit" "0" \
+   "$(fault_run '/fault Sw stuck1\n/commit\n> Sw = 0\n/fault Sw off\n/commit\n/step\n> S\n' 1)"
+ck "offset=N on an analog, and the list shows it with X.true" "$(printf '1007\nLvl offset=1000  (true 7)')" \
+   "$(fault_run '/fault Lvl offset=1000\n> Lvl = 7\n/commit\n/step\n> L\n/fault\n' 2)"
+ck "an output is no input to break" "not an input of the program: S" \
+   "$(fault_run '/fault S stuck1\n' 1)"
+ck "a mode that is none" "no fault mode: wobble" "$(fault_run '/fault Sw wobble\n' 1)"
 
 # --- /commit keeps .rx -------------------------------------------------------
 #

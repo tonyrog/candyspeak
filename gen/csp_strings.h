@@ -165,6 +165,10 @@ extern rochar s_err_sim_name[82] RODATA;
 #define ros_err_sim_name ((rostring_t) s_err_sim_name)
 extern rochar s_err_sim_write[87] RODATA;
 #define ros_err_sim_write ((rostring_t) s_err_sim_write)
+extern rochar s_err_sim_only[67] RODATA;
+#define ros_err_sim_only ((rostring_t) s_err_sim_only)
+extern rochar s_err_fault_mode[74] RODATA;
+#define ros_err_fault_mode ((rostring_t) s_err_fault_mode)
 extern rochar s_LP[2] RODATA;
 #define ros_LP ((rostring_t) s_LP)
 extern rochar s_RP[2] RODATA;
@@ -391,6 +395,10 @@ extern rochar s_cycle[6] RODATA;
 #define ros_cycle ((rostring_t) s_cycle)
 extern rochar s_latch[6] RODATA;
 #define ros_latch ((rostring_t) s_latch)
+extern rochar s_set_fault[10] RODATA;
+#define ros_set_fault ((rostring_t) s_set_fault)
+extern rochar s_clear_fault[12] RODATA;
+#define ros_clear_fault ((rostring_t) s_clear_fault)
 extern rochar s_MOV[4] RODATA;
 #define ros_MOV ((rostring_t) s_MOV)
 extern rochar s_ADD[4] RODATA;
@@ -543,6 +551,8 @@ extern rochar s_cmd_step[5] RODATA;
 #define ros_cmd_step ((rostring_t) s_cmd_step)
 extern rochar s_cmd_clock[6] RODATA;
 #define ros_cmd_clock ((rostring_t) s_cmd_clock)
+extern rochar s_cmd_fault[6] RODATA;
+#define ros_cmd_fault ((rostring_t) s_cmd_fault)
 extern rochar s_cmd_upgrade[8] RODATA;
 #define ros_cmd_upgrade ((rostring_t) s_cmd_upgrade)
 extern rochar s_cmd_live[5] RODATA;
@@ -599,6 +609,8 @@ extern rochar s_h_step[41] RODATA;
 #define ros_h_step ((rostring_t) s_h_step)
 extern rochar s_h_clock[45] RODATA;
 #define ros_h_clock ((rostring_t) s_h_clock)
+extern rochar s_h_fault[56] RODATA;
+#define ros_h_fault ((rostring_t) s_h_fault)
 extern rochar s_h_live[39] RODATA;
 #define ros_h_live ((rostring_t) s_h_live)
 extern rochar s_h_resume[37] RODATA;

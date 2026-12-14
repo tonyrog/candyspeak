@@ -1139,11 +1139,14 @@ builtin(I) ->
 	     {"print", []}, {"print", []}, {"print", []}, {"print", []},
 	     {"println", []}, {"println", []}, {"println", []}, {"println", []},
 	     {"println", []},
-	     {"tick", []}, {"cycle", []}, {"latch", []}}).
+	     {"tick", []}, {"cycle", []}, {"latch", []},
+	     %% host only, a --sim's (CSP_FAULTS)
+	     {"set_fault", [index]}, {"set_fault", [index]},
+	     {"clear_fault", [index]}, {"clear_fault", [index]}}).
 
 fcall(Env, B, [_X, {idx, Idx}, {usr, Usr}, {avt, Avt}]) ->
     {Name, Decl} = case Usr of
-		       0 when Idx < 24 -> builtin(Idx);
+		       0 when Idx < 28 -> builtin(Idx);
 		       _ -> {"f" ++ integer_to_list(Idx), []}
 		   end,
     Args = maps:get(arg, B),

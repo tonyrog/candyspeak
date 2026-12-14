@@ -682,6 +682,37 @@ void csp_dump_fired(FILE* f, csp_rt_t* st)
 }
 #endif
 
+#ifdef CSP_FAULTS
+// The faults on, a line of their own beside the state: {faults,Cycle,[{"X",
+// ["stuck1",...],True},...]}. True is X.true, what the world says; the state
+// has X, what the program reads. An empty list when the last one went off.
+void csp_dump_faults(FILE* f, csp_rt_t* st)
+{
+    index_t ix;
+    uint16_t modes;
+    ivalue_t truev;
+    int i, m, fm;
+
+    fprintf(f, "{faults,%d,[", st->cycle);
+    for (i = 0; csp_fault_at(i, &ix, &modes, &truev); i++) {
+	fprintf(f, "%s{\"", i ? "," : "");
+	csp_dump_var_name(f, st, GLOBAL, INDEX(ix));
+	fprintf(f, "\",[");
+	for (m = 1, fm = 1; m < FAULT_NMODES; m++) {
+	    if (modes & (1u << m)) {
+		char w[24];
+		csp_fault_word(ix, m, w, sizeof(w));
+		fprintf(f, "%s\"%s\"", fm ? "" : ",", w);
+		fm = 0;
+	    }
+	}
+	fprintf(f, "],%ld}", (long)truev);
+    }
+    fprintf(f, "]}.\n");
+    fflush(f);
+}
+#endif
+
 void csp_dump_state(FILE* f, csp_rt_t* st, csp_lang_t lang)
 {
     int i, q;

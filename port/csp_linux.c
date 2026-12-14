@@ -580,6 +580,10 @@ static int serial_line_owing(csp_rt_t* st, int* owed)
 
 // After a /reset: the values as they are at cycle 0, nothing fired, and the
 // clock from 0 again.
+#ifdef CSP_FAULTS
+static int fault_gen_dumped;    // csp_fault_gen at the last {faults,...} line
+#endif
+
 static void reset_dump(FILE* f, csp_rt_t* st, csp_lang_t lang,
 		       uint32_t* start_time, int* owed)
 {
@@ -3055,9 +3059,19 @@ loop:
 
     csp_output(&state);
 
+#ifdef CSP_FAULTS
+    if (csp_fault_dirty || (csp_fault_gen != fault_gen_dumped))
+	dump_owed = 1;
+#endif
     if (anyd || dump_owed) {
 	if (debug_trace)
 	    csp_dump_state(state_file, &state, lang);
+#ifdef CSP_FAULTS
+	if (debug_trace && (lang == ERLANG) && (csp_fault_gen != fault_gen_dumped))
+	    csp_dump_faults(state_file, &state);
+	fault_gen_dumped = csp_fault_gen;
+	csp_fault_dirty = 0;
+#endif
     }
     dump_owed = 0;
 #if defined(CSP_HAVE_FIRED)

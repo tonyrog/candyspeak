@@ -114,3 +114,5 @@ println println
 tick tick
 cycle cycle
 latch latch
+set_fault set_fault
+clear_fault clear_fault

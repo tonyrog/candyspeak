@@ -848,6 +848,7 @@ typedef uint32_t xindex_t;
 #else
 #define MAX_LINE_TOKENS 240
 #define CSP_EXPAND          // `[i=a..b] <line>' and `[op i=a..b : <expr>]'
+#define CSP_FAULTS          // set_fault/clear_fault in a --sim, /fault
 #endif
 
 #define CSP_TRUE  1   // a comparison is 1 or 0, as in C
@@ -1813,6 +1814,9 @@ typedef enum {
     // A --sim file naming the program's own state, or writing its output.
     ERR_SIM_NAME,
     ERR_SIM_WRITE,
+    // set_fault/clear_fault outside a simulation; a mode that is none.
+    ERR_SIM_ONLY,
+    ERR_FAULT_MODE,
 } csp_err_t;
 
 // parser state, save state before parse
@@ -3104,6 +3108,26 @@ typedef struct PACKED {
 
 // Built-in function table (defined in csp_rt.c)
 extern const csp_func_t csp_builtin_funcs[];
+
+#ifdef CSP_FAULTS
+// FAULTS, host only: between the world and the program. What the world
+// writes to an input (a --sim's rule, a `>' from the panel) is X.true; the
+// program reads X, X.true through the faults switched on. See csp_rt.c.
+enum {
+    FAULT_NONE = 0, FAULT_STUCK0, FAULT_STUCK1, FAULT_STUCK, FAULT_INVERT,
+    FAULT_OFFSET, FAULT_FROZEN, FAULT_DELAY, FAULT_NOISE, FAULT_NMODES
+};
+extern int  csp_fault_dirty;          // X moved by a fault: dump the state
+extern int  csp_fault_gen;            // counts every fault on or off
+extern int  csp_fault_mode(const char* s, int len);
+extern const char* csp_fault_name(int mode);
+extern int  csp_fault_set(csp_rt_t* st, index_t ix, int mode, ivalue_t arg);
+extern int  csp_fault_clear(csp_rt_t* st, index_t ix, int mode);
+extern int  csp_fault_at(int i, index_t* ix, uint16_t* modes, ivalue_t* truev);
+extern int  csp_fault_word(index_t ix, int mode, char* buf, int size);
+extern void csp_fault_pre(csp_rt_t* st);
+extern void csp_fault_post(csp_rt_t* st);
+#endif
 extern const uint8_t csp_num_builtin_funcs RODATA;  /* read with ro_byte */
 
 extern csp_func_fn func_fn(const csp_func_t* fn, int i, int rom);

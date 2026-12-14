@@ -178,6 +178,9 @@ static uint32_t ram_free(csp_rt_t* st);
 static int cmd_clock(csp_rt_t* st, int argc, char* argv[]);
 #endif /* !CSP_REXEC_SLIM */
 #endif
+#if defined(CSP_FAULTS) && !defined(CSP_REXEC_SLIM)
+static int cmd_fault(csp_rt_t* st, int argc, char* argv[]);
+#endif
 #if defined(CSP_HAVE_FLASH)
 #if !defined(CSP_REXEC_SLIM)
 static int cmd_upgrade(csp_rt_t* st, int argc, char* argv[]);
@@ -228,6 +231,9 @@ static const csp_cmd_t builtin_cmds[] = {
     { ros_cmd_step,   H(ros_h_step),    cmd_step },
 #if defined(CSP_HAVE_FIRED)
     { ros_cmd_clock,  H(ros_h_clock),   cmd_clock },
+#endif
+#ifdef CSP_FAULTS
+    { ros_cmd_fault,  H(ros_h_fault),   cmd_fault },
 #endif
 #if defined(CSP_HAVE_FLASH)
     { ros_cmd_upgrade, H(ros_h_upgrade), cmd_upgrade },
@@ -3878,14 +3884,24 @@ int      csp_clock_held = 0;
 uint32_t csp_clock_ms = 0;
 
 // /clock [N] -- hold the clock and move it N ms forward (default 0: just hold
-// it); /resume lets it go from where it was held. A replayed trace says how
-// much time passes before each step. On the wall clock it is however long a
-// person takes to click, and every timer has run out by then.
+// it); /clock run, or /resume, lets it go from where it was held. A replayed
+// trace says how much time passes before each step. On the wall clock it is
+// however long a person takes to click, and every timer has run out by then
+// -- and a panel that stops ticking a paused csp holds it so (candid's pause),
+// the timers going on where they were when it ticks again.
 static int cmd_clock(csp_rt_t* st, int argc, char* argv[])
 {
     long n = 0;
 
     (void)st;
+    if ((argc >= 1) && (argv[0][0] == 'r') && (argv[0][1] == 'u') &&
+	(argv[0][2] == 'n') && (argv[0][3] == '\0')) {
+	csp_clock_held = 0;
+	// read once now: the port takes the time it was let go at from its
+	// next read, and a paused csp makes none until its next step
+	(void) csp_time_ms();
+	return CSP_CMD_OK;
+    }
     if (argc >= 1) {
 	const char* p = argv[0];
 	if (*p == '\0')
@@ -3898,8 +3914,104 @@ static int cmd_clock(csp_rt_t* st, int argc, char* argv[])
     if (!csp_clock_held) {
 	csp_clock_ms = csp_time_ms();
 	csp_clock_held = 1;
+	(void) csp_time_ms();   // the port sees the hold now, not at a step
     }
     csp_clock_ms += (uint32_t)n;
+    return CSP_CMD_OK;
+}
+#endif
+
+#ifdef CSP_FAULTS
+// "stuck=5" or "stuck" then "5": a mode and its number, -1 for no mode.
+static int fault_arg(const char* s, const char* next, ivalue_t* n, int* used)
+{
+    const char* eq = strchr(s, '=');
+    int len = eq ? (int)(eq - s) : (int)strlen(s);
+    const char* num = eq ? eq + 1 : next;
+    int m = csp_fault_mode(s, len);
+    char* end;
+
+    *n = 0;
+    *used = 0;
+    if (m == FAULT_NONE)
+	return -1;
+    if (num && *num) {
+	long v = strtol(num, &end, 10);
+	if (*end == '\0') {
+	    *n = (ivalue_t)v;
+	    *used = !eq;
+	} else if (eq)
+	    return -1;
+    }
+    return m;
+}
+
+// /fault                  the faults on, one line each
+// /fault X MODE [N] ...   switch on, MODE as varp writes it (stuck1, delay=3)
+// /fault X off [MODE]     switch off, every one or the one
+//
+// From the next commit the program reads X through them; the world goes on
+// writing X.true. See the faults in csp_rt.c.
+static int cmd_fault(csp_rt_t* st, int argc, char* argv[])
+{
+    index_t ix;
+    uint16_t modes;
+    ivalue_t truev, n;
+    int i, m, used;
+
+    if (argc == 0) {
+	for (i = 0; csp_fault_at(i, &ix, &modes, &truev); i++) {
+	    csp_print_str_at(st, decl_name_pos(st, ix));
+	    for (m = 1; m < FAULT_NMODES; m++) {
+		if (modes & (1u << m)) {
+		    char w[24];
+		    csp_fault_word(ix, m, w, sizeof(w));
+		    csp_print_char(' ');
+		    csp_print_str(w);
+		}
+	    }
+	    csp_print_lit("  (true ");
+	    csp_print_int(truev);
+	    csp_print_line(")");
+	}
+	if (i == 0)
+	    csp_print_line("no faults");
+	return CSP_CMD_OK;
+    }
+    {
+	const tstr_t sn = { argv[0], (int)strlen(argv[0]) };
+	ix = csp_lookup_decl(st, &sn);
+    }
+    if (ix == BAD_INDEX) {
+	csp_print_lit("unknown: ");
+	csp_print_str(argv[0]);
+	csp_println();
+	return CSP_CMD_ERROR;
+    }
+    if (argc < 2)
+	return CSP_CMD_ERROR;
+    if (strcmp(argv[1], "off") == 0) {
+	m = FAULT_NONE;
+	if ((argc > 2) && ((m = fault_arg(argv[2], NULL, &n, &used)) < 0))
+	    return CSP_CMD_ERROR;
+	csp_fault_clear(st, ix, m);
+	return CSP_CMD_OK;
+    }
+    for (i = 1; i < argc; i++) {
+	if ((m = fault_arg(argv[i], (i + 1 < argc) ? argv[i+1] : NULL, &n, &used)) < 0) {
+	    csp_print_lit("no fault mode: ");
+	    csp_print_str(argv[i]);
+	    csp_println();
+	    return CSP_CMD_ERROR;
+	}
+	if (csp_fault_set(st, ix, m, n) < 0) {
+	    csp_print_lit("not an input of the program: ");
+	    csp_print_str(argv[0]);
+	    csp_println();
+	    return CSP_CMD_ERROR;
+	}
+	i += used;
+    }
     return CSP_CMD_OK;
 }
 #endif

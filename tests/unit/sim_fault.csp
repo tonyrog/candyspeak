@@ -1,0 +1,12 @@
+// sim_door's controller, and a door whose limit switch breaks
+// (tests/unit/sim/door_fault.csp): the simulation sticks the switch at 0 just
+// before the door is open, and lets it go later. A fault set from the
+// simulation is a fault on the program's input: the program sees the switch
+// stuck, the world goes on with the door open.
+#digital Open in 1
+#digital Motor out 2
+#variable Done = 0
+#variable Asked = 0
+Asked = 1 ? cycle() == 2
+Motor = Asked && !Open
+Done = 1 ? Asked && Open

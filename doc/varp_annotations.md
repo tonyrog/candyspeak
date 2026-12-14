@@ -125,9 +125,71 @@ the smallest sets that break it, the minimal cut sets, are well defined.
 In a trace a fault reads as `Enable.stuck0` (active) and
 `Enable.stuck0.allowed`, and the world as `Enable.true`.
 
-Refused: a fault on a signal a rule writes, on a pin read with `rising()` or
-`falling()`, and a mode the signal's kind does not have (`invert` on an
-analog, say).
+One signal's modes may be on several lines, one to switch off without the
+other: they are read as one line.
+
+Refused: a fault on a signal a program rule writes, on a pin read with
+`rising()` or `falling()`, and a mode the signal's kind does not have
+(`invert` on an analog, say). A signal the world writes (see below) may have
+faults.
+
+## Switching annotations off
+
+An annotation commented out is off: `// #annotate varp DoorClosed stuck1`.
+No tool reads it, but candid's editor shows it as the card it is, with ✕ and
+dimmed, and `-` or a double click on its number switches it on and off again,
+as with a rule. That is how to choose among fault modes and options without
+losing them. Only `varp` and `panel` lines are taken: `// #annotate says ...`
+is prose.
+
+## A world
+
+(A simulation's `set_fault(X, mode) ? G` — a fault that comes when something
+happens in the world, see the manual's "Faults (host only)" — is **not** in the
+model: varp proves in a world where it never happens, and the header of the
+generated file lists those lines. A fault varp reasons about is written here.)
+
+
+A simulation beside the program (`X.sim.csp`, `csp --sim`) can be the model of
+its world: `candyspeak_varp:model(File, [{sim, Sim}])`, or candid's solver
+pane while a simulation is loaded and on. Its rules run in every state, in the
+program's cycles; an input it writes follows it instead of being free, and what
+it does not write -- a button, its own `#digital Block in` -- stays free. An
+answer then holds in that world, and the pane says which (`-- in X.sim.csp`).
+See the manual, "Proving in a world".
+
+An input the world writes may have fault modes. The simulation then writes and
+reads `X.true`, and the program reads `X` through the faults: the sensor between
+the two. The property is best said over the world (`DoorPos == 0`, not
+`DoorClosed`), since that is what a fault cannot lie about.
+
+    $ demo/hiss_fault: !(MotorUp || MotorDn) || DoorPos == 0
+                       DoorClosed stuck0 stuck1, faults max=1
+    one switch          broken in 19 cycles: stuck1 while the doors open
+    two, both needed    proved, 1-induction
+
+With two switches the motor needs both, and when they disagree the elevator
+stops in EMERGENCY with SensFault lit.
+
+## Cycle time
+
+    #annotate varp dt max=20 min=10
+
+says how long a cycle can take, in milliseconds: `u_dt`, the time that passes
+before each step, is assumed to be at most `max` and at least `min` in every
+step. Either may be left out. Without it a cycle takes any time, and a property
+that depends on the program being run often enough cannot be proved: one long
+cycle and a box on a conveyor slides past a sensor's 50 mm window unseen.
+
+    $ belt.csp, belt.sim.csp: Pos <= 2100
+    no dt                 broken in 6 cycles: 512, 768, 821 ms, past the window
+    dt max=20 min=10      proved, 10-induction
+    dt max=20             not within 14, not proved
+
+A proof with it holds for a program that the hardware runs at least every `max`
+ms: a requirement on the board, written next to the program. `min` is there for
+induction: with cycles of 1 ms a box crawls the last 50 mm in 50 cycles, and the
+induction would have to look that far back.
 
 ## hidden
 
@@ -170,7 +232,8 @@ a widget.
   at the last commit, kept as `u_e_V`, last cycle's value.
 - **Timers**: whether a timer runs and how long it has run, and one input
   `u_dt`, the milliseconds that pass before each step, the same for every
-  timer and any amount. `timeout(T)`, `T.fired`, `T` and `elapsed(T)` read
+  timer and any amount (see Cycle time). `timeout(T)`, `T.fired`, `T` and
+  `elapsed(T)` read
   from them. `T = 1` starts a timer over and `T = 0` stops it.
   - **A period a rule writes** (`T.period = X`) is a state of its own. The
     runtime holds the time that has passed against the new period in the next

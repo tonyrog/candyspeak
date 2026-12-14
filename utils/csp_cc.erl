@@ -1200,7 +1200,12 @@ func(F, A) ->
 	   {"println", 4, false, integer, [any, any, any, any]},
 	   {"tick", 0, false, integer, []},
 	   {"cycle", 0, false, integer, []},
-	   {"latch", 1, false, integer, [integer]}],
+	   {"latch", 1, false, integer, [integer]},
+	   %% host only, a --sim's (CSP_FAULTS); the mode word is a number by now
+	   {"set_fault", 2, false, integer, [index, integer]},
+	   {"set_fault", 3, false, integer, [index, integer, integer]},
+	   {"clear_fault", 1, false, integer, [index]},
+	   {"clear_fault", 2, false, integer, [index, integer]}],
     case [{I, P, R, Ts} || {I, {N, Ar, P, R, Ts}} <- lists:zip(lists:seq(0, length(Tab) - 1), Tab),
 			   N =:= F, Ar =:= A] of
 	[X] -> X;

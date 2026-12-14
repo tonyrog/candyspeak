@@ -6986,6 +6986,49 @@ NOINLINE static int for_line(csp_rt_t* st, char* str, token_t* tv, size_t num)
  * and leaving it out on a board leaves the program as it was. The program's
  * #constants it may read: they are the drawing it was built from.
  */
+#ifdef CSP_FAULTS
+// set_fault(X, stuck1) and clear_fault(X, stuck1): the mode is a WORD, varp's
+// own, and becomes its number here, before the line is parsed -- a mode is no
+// name the program has. Only a simulation may break the program's inputs: in
+// the program itself the call is an error, whatever its mode.
+NOINLINE static int fault_words(csp_rt_t* st, token_t* tv, size_t num)
+{
+    int k, j, d;
+
+    for (k = 0; k + 1 < (int) num; k++) {
+	tstr_t* s = &tv[k].v.str;
+	if ((tv[k].t != WORD) || (tv[k+1].t != LP))
+	    continue;
+	if (!(((s->len == 9) && (ro_memcmp(s->ptr, s_set_fault, 9) == 0)) ||
+	      ((s->len == 11) && (ro_memcmp(s->ptr, s_clear_fault, 11) == 0))))
+	    continue;
+	if (!st->cs->sim_base) {
+	    if (csp_set_error(st, ERR_SIM_ONLY))
+		csp_set_err_arg_tstr(st, 0, s);
+	    return -1;
+	}
+	// the second argument: past the first comma at the call's own depth
+	for (j = k + 2, d = 1; (j < (int) num) && (d > 0); j++) {
+	    if ((tv[j].t == LP) || (tv[j].t == LB)) d++;
+	    else if ((tv[j].t == RP) || (tv[j].t == RB)) d--;
+	    else if ((d == 1) && (tv[j].t == COMMA)) break;
+	}
+	if ((j + 1 < (int) num) && (d == 1) && (tv[j+1].t == WORD)) {
+	    tstr_t* w = &tv[j+1].v.str;
+	    int m = csp_fault_mode(w->ptr, w->len);
+	    if (m == FAULT_NONE) {
+		if (csp_set_error(st, ERR_FAULT_MODE))
+		    csp_set_err_arg_tstr(st, 0, w);
+		return -1;
+	    }
+	    tv[j+1].t = INT;
+	    tv[j+1].v.val.i = m;
+	}
+    }
+    return 0;
+}
+#endif
+
 NOINLINE static int sim_check(csp_rt_t* st, const token_t* tv, size_t num)
 {
     int k, d = 0, rhs = 0;
@@ -7061,6 +7104,11 @@ NOINLINE int csp_parse(csp_rt_t* st, char* str)
 	// The REPL never saw it because csp_process_line clears the error itself
 	// before each line. This is the same thing for the file path.
 	csp_clr_error(st);
+#ifdef CSP_FAULTS
+	if (fault_words(st, tv, num) < 0)
+	    r = -1;
+	else
+#endif
 	if (st->cs->sim_base && (sim_check(st, tv, num) < 0))
 	    r = -1;
 	else {

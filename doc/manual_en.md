@@ -2197,6 +2197,52 @@ candid runs `X.sim.csp` beside `X.csp` when there is one, and shows the inputs
 it writes as outputs — lamps and meters, not buttons. What is left to click is
 what a person would do: press a button, pull a switch.
 
+### Faults (host only)
+
+On the host an input can be **broken** between the world and the program. The
+world — the simulation, a `>` at the console, candid's buttons — goes on
+writing the true value, `X.true`; the program reads `X` through the faults
+switched on, from the next commit. The modes are varp's
+(`#annotate varp X stuck1`, see `doc/varp_annotations.md`):
+
+| Mode | The program reads |
+|---|---|
+| `stuck0`, `stuck1`, `stuck=N` | 0, 1, N |
+| `invert` | `!X.true` (a `#digital`) |
+| `offset=N` | `X.true + N` |
+| `frozen` | X as it was when the fault came on |
+| `delay=N` | `X.true` N cycles late (1..16) |
+| `noise` | anything, again every cycle |
+
+A simulation switches them with two functions, the mode a word — and under a
+guard, a fault comes **when something happens in the world**:
+
+```
+// the second door switch sticks open once the car has been up and down
+set_fault(DoorClosed2, stuck0) ? Trips == 2
+set_fault(FloorTemp, offset, 40) ? SimT > 60000
+clear_fault(DoorClosed2) ? Repaired
+clear_fault(FloorTemp, offset)
+```
+
+They are the simulation's only: in the program itself `set_fault` is an error,
+so a program can never reach the layer, and a board has none. At the console:
+
+```
+/fault DoorClosed stuck1        on
+/fault Temp offset=40           a mode with its number (or: offset 40)
+/fault DoorClosed off           every fault of it off (or: off stuck1)
+/fault                          the faults on, each with X.true
+```
+
+With `-Q -L erlang` a line `{faults,Cycle,[{"X",["stuck1"],True},...]}.`
+follows the state whenever a fault comes on or goes off: candid lights the
+fault keys from it (see candid's `doc/candid.md`).
+
+varp does not take a scripted fault: it proves in a world where
+`set_fault` never happens, and the varp file's header lists the lines it left
+out. A fault varp reasons about is an annotation.
+
 ### Proving in a world
 
 The simulation is also a model of the world for varp. Translated together
@@ -2390,7 +2436,7 @@ Start interactive mode with `-i`:
 | `/pause` | Freeze execution; the prompt stays live |
 | `/step [N]` | Run N cycles (default 1) and pause again |
 | `/dump rom [slot]`, `/dump eeprom`, `/dump patch`, `/dump state` | The image, the stored patch, the running patch, or the values, as hex lines for a host |
-| `/clock [N]` | Hold the clock and move it N ms forward, until `/resume` (host only) |
+| `/clock [N]` | Hold the clock and move it N ms forward, until `/clock run` or `/resume` (host only) |
 | `/resume` | Continue (rebuilds first if the program was edited) |
 | `/live` | Freeze the *rules* but keep I/O running |
 | `/latch on` | Hold outputs (freeze current values) |
@@ -2590,8 +2636,10 @@ not the time you took to type — so a timer runs out at the step you say:
 /step              # now
 ```
 
-`/resume` lets the clock go again, from where it was held. Only the host build
-(`csp` on Linux) has it; the panel's replay is what it is for.
+`/resume` lets the clock go again, from where it was held, and so does
+`/clock run` without leaving the pause — what candid sends when its Go starts
+ticking a paused csp again, after holding the clock at its pause. Only the host
+build (`csp` on Linux) has it; the panel's replay and pause are what it is for.
 
 ### Dumps for a host
 

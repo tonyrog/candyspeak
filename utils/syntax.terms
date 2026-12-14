@@ -403,5 +403,10 @@
   {println,  4, impure},
   {tick,     0, impure},
   {cycle,    0, impure},
-  {latch,    1, impure}]}.
+  {latch,    1, impure},
+  %% host only (CSP_FAULTS), in a --sim: after every other, so no index moves
+  {set_fault,   2, impure},
+  {set_fault,   3, impure},
+  {clear_fault, 1, impure},
+  {clear_fault, 2, impure}]}.
 

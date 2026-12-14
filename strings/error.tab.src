@@ -59,3 +59,5 @@ err_for_shadow %s in [%s=..] is already a name -- an expansion needs one of its 
 err_for_const a bound or a filter in [..] is fixed when the program is built -- it must be a constant
 err_sim_name %s is the program's -- a simulation sees only its #digital, #analog and #constant
 err_sim_write %s is an output of the program -- a simulation writes its inputs and reads its outputs
+err_sim_only %s is the world's -- only a simulation breaks the program's inputs
+err_fault_mode %s is no fault mode: stuck0 stuck1 stuck invert offset frozen delay noise

@@ -529,13 +529,27 @@ hidden(C) ->
 %% property's X.true read as it: `fmodes' [{X, [{Mode, Value}]}] in the
 %% order the modes nest, `franges' [{X, Min, Max}].
 faults(C = #{faults := []}) -> C#{fmodes => [], franges => []};
-faults(C) ->
-    Sigs = maps:get(sigs, C),
+faults(C0) ->
+    Sigs = maps:get(sigs, C0),
+    %% An input the world writes (a simulation, `{sim, File}') may have
+    %% faults: the simulation writes X.true and reads it, the program reads X
+    %% through the faults -- the sensor between the world and the program.
+    Sim = maps:get(sim, C0),
+    InWorld = fun(X) ->
+		      Ws = [F || #{target := T, file := F} <- maps:get(rules, C0), T =:= X],
+		      Ws =/= [] andalso lists:all(fun(F) -> F =:= Sim end, Ws)
+	      end,
+    ByWorld = [X || {X, Ms, _} <- merge_faults(maps:get(faults, C0)),
+		    [M || {M, _} <- Ms, M =/= "hidden", M =/= "min", M =/= "max"] =/= [],
+		    InWorld(X)],
+    C = world_writes(ByWorld, C0),
     Written = [T || #{target := T} <- maps:get(rules, C), is_list(T)],
     Edges = lists:usort([N || #{guard := G, expr := E} <- maps:get(rules, C),
 			      N <- edge_args(G) ++ edge_args(E)]),
+    %% One signal's modes may be on several lines, one to switch off without
+    %% the others: they are one signal's, in one assumption.
     Fs = [fault_modes(X, Ms, Loc, Sigs, Written, Edges)
-	  || {X, Ms, Loc} <- maps:get(faults, C)],
+	  || {X, Ms, Loc} <- merge_faults(maps:get(faults, C))],
     Mode = [{X, Md} || {X, Md, _} <- Fs, Md =/= []],
     True = fun(X) -> X ++ ".true" end,
     Faulted = [X || {X, _} <- Mode],
@@ -551,6 +565,36 @@ faults(C) ->
 			undefined -> 1;
 			K -> K
 		    end}.
+
+merge_faults(Fs) ->
+    Xs = lists:usort([X || {X, _, _} <- Fs]),
+    [{X, lists:append([Ms || {X1, Ms, _} <- Fs, X1 =:= X]),
+      hd([L || {X1, _, L} <- Fs, X1 =:= X])} || X <- Xs].
+
+%% The simulation's rules on X.true, for every X of Xs: what it writes and
+%% what it reads of them is the world's, the program's X is the sensor's.
+world_writes([], C) -> C;
+world_writes(Xs, C = #{sim := Sim}) ->
+    True = fun R({field, L, {'WORD', L2, X}}) ->
+		   case lists:member(X, Xs) of
+		       true -> {field, L, {'WORD', L2, X ++ ".true"}};
+		       false -> {field, L, {'WORD', L2, X}}
+		   end;
+	       R(T) when is_tuple(T) -> list_to_tuple([R(E) || E <- tuple_to_list(T)]);
+	       R(L) when is_list(L), L =/= [], not is_integer(hd(L)) -> [R(E) || E <- L];
+	       R(E) -> E
+	   end,
+    C#{rules := [case F =:= Sim of
+		     true ->
+			 R#{target := case lists:member(T, Xs) of
+					  true -> T ++ ".true";
+					  false -> T
+				      end,
+			    expr := True(E),
+			    guard := case G of undefined -> G; _ -> True(G) end};
+		     false -> R
+		 end || R = #{file := F, target := T, expr := E, guard := G}
+			    <- maps:get(rules, C)]}.
 
 %% X.true in a property: the world's X when X has faults, else X itself --
 %% with no fault the two are the same. An `inputs' annotation is about the
@@ -1201,7 +1245,7 @@ collect(Ast, Top, Opts) ->
 	  timers => [], top => Top, file => Top, scope => "", insts => [],
 	  faults => [], fault_max => proplists:get_value(fault_max, Opts),
 	  params => proplists:get_value(params, Opts, free),
-	  sim => proplists:get_value(sim, Opts)},
+	  sim => proplists:get_value(sim, Opts), dt => {0, none}},
     C1 = cycle_assumes(proplists:get_value(cycle_assumes, Opts, []),
 		       question(proplists:get_value(reach, Opts),
 				lists:foldl(fun item/2, C, Ast))),
@@ -1353,6 +1397,21 @@ item({annotate, Ln, {'WORD', _, "varp"}, {'WORD', _, "faults"}, KVs}, C)
 	_ -> throw({varp_annotate, loc_text(Ln, imported(C)), "faults",
 		    {syntax, "faults max=K"}})
     end;
+%% CYCLE TIME: `#annotate varp dt max=20 min=1', the ms a cycle can take.
+%% u_dt is any amount without it -- a cycle that lasts a second, past a
+%% sensor's window -- and with it, what the hardware promises: a proof then
+%% holds for a program run at least that often.
+item({annotate, Ln, {'WORD', _, "varp"}, {'WORD', _, "dt"}, KVs}, C)
+  when is_list(KVs) ->
+    Bad = fun() -> throw({varp_annotate, loc_text(Ln, imported(C)), "dt",
+			  {syntax, "dt max=N min=N"}})
+	  end,
+    lists:foldl(fun({{'WORD', _, "max"}, {'INT', _, V}}, Ci = #{dt := {Lo, _}}) ->
+			Ci#{dt := {Lo, list_to_integer(V)}};
+		   ({{'WORD', _, "min"}, {'INT', _, V}}, Ci = #{dt := {_, Hi}}) ->
+			Ci#{dt := {list_to_integer(V), Hi}};
+		   (_, _) -> Bad()
+		end, C, KVs);
 item({annotate, Ln, {'WORD', _, "varp"}, {'WORD', _, X}, KVs}, C)
   when is_list(KVs) ->
     F = imported(C),
@@ -2425,9 +2484,21 @@ lemmas(C) ->
 	  || N <- maps:get(order, C), lists:member(N, maps:get(written, C)),
 	     not lists:member(N, maps:get(free, C)),
 	     not maps:get(float, maps:get(N, Sigs), false)],
-    %% a State starts in INIT and falls through to NORMAL
-    Ss = [{"St", [0, 1 | Vals("State")]} |
-	  [{inst_st(I), [0, 1 | Vals(I ++ ".State")]} || I <- maps:get(insts, C)]],
+    %% a State starts in INIT and falls through to NORMAL -- unless a rule of
+    %% INIT that always fires moves it elsewhere, and then NORMAL is a state
+    %% only a rule writing it reaches (k-induction started in it otherwise:
+    %% NORMAL runs none of the program's #in blocks)
+    Away = fun(T) -> lists:any(fun(#{target := T1, guard := undefined,
+				     states := ["INIT"]}) -> T1 =:= T;
+				  (#{target := T1, guard := undefined,
+				     states := {_, ["INIT"]}}) -> T1 =:= T;
+				  (_) -> false
+			       end, Rules)
+	   end,
+    First = fun(T) -> case Away(T) of true -> [0]; false -> [0, 1] end end,
+    Ss = [{"St", First("State") ++ Vals("State")} |
+	  [{inst_st(I), First(I ++ ".State") ++ Vals(I ++ ".State")}
+	   || I <- maps:get(insts, C)]],
     %% one that allows every value of its width says nothing
     Sb = state_bits(C),
     Width = maps:from_list([{varp_name(N), maps:get(width, S)}
@@ -2586,7 +2657,33 @@ world_note(#{sim := undefined}) -> "";
 world_note(#{sim := Sim}) ->
     ["// WORLD: ", filename:basename(Sim), " runs beside the program, and the inputs\n"
      "// it writes follow it. A proof holds in THAT world: the simulation is an\n"
-     "// assumption. Prove safety without it; progress may need it.\n"].
+     "// assumption. Prove safety without it; progress may need it.\n",
+     scripted_note(Sim)].
+
+%% set_fault/clear_fault in the simulation break an input at run time. They
+%% are not in the model -- a fault varp knows is `#annotate varp X mode' -- so
+%% the proof is in a world where they never happen, and the header says so.
+scripted_note(Sim) ->
+    case file:read_file(Sim) of
+	{ok, Bin} ->
+	    Ls0 = string:split(unicode:characters_to_list(Bin), "\n", all),
+	    Ls = [{N, L} || {N, L} <- lists:zip(lists:seq(1, length(Ls0)), Ls0),
+			    scripted(L)],
+	    case Ls of
+		[] -> "";
+		_ -> ["// NOT IN THE MODEL, so never happening in it -- a fault varp\n"
+		      "// can take is `#annotate varp X mode':\n",
+		      [["//   ", filename:basename(Sim), ":", integer_to_list(N), ": ",
+			string:trim(L), "\n"] || {N, L} <- Ls]]
+	    end;
+	_ -> ""
+    end.
+
+scripted(L) ->
+    T = string:trim(L, leading),
+    not lists:prefix("//", T) andalso
+	(string:find(T, "set_fault(") =/= nomatch orelse
+	 string:find(T, "clear_fault(") =/= nomatch).
 
 free_note(C) ->
     case maps:get(free, C) of
@@ -2720,7 +2817,8 @@ decls(C) ->
 				   end] || {T, P, _} <- Ts]),
 		";\n"
 		"    // ms that pass before the step, the same for every timer\n"
-		"    input u_dt:", integer_to_list(bits(max_period(C))), ";\n"]
+		"    input u_dt:", integer_to_list(bits(max_period(C))), ";\n",
+		dt_assume(maps:get(dt, C))]
      end,
      case Abs of
 	 [] -> "";
@@ -2729,6 +2827,16 @@ decls(C) ->
 		"    input ",
 		lists:join(", ", [[N, ":1"] || N <- Abs]), ";\n"]
      end].
+
+%% #annotate varp dt: what a cycle can take, assumed in every step.
+dt_assume({0, none}) -> "";
+dt_assume({Lo, Hi}) ->
+    ["    // #annotate varp dt: a cycle takes ",
+     case Hi of none -> ""; _ -> ["at most ", integer_to_list(Hi), " ms"] end,
+     case {Lo, Hi} of {0, _} -> ""; {_, none} -> ["at least ", integer_to_list(Lo), " ms"];
+	 _ -> [" and at least ", integer_to_list(Lo)] end, "\n",
+     [["    assume u_dt <= ", integer_to_list(Hi), ";\n"] || Hi =/= none],
+     [["    assume u_dt >= ", integer_to_list(Lo), ";\n"] || Lo > 0]].
 
 max_period(C) -> lists:max([per_max(T, P, C) || {T, P, _} <- maps:get(timers, C)]).
 
